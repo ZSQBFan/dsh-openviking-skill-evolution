@@ -154,11 +154,41 @@ test('legacy 30 minute cooldown migrates once and can still be explicitly select
   assert.equal((await createGovernance(options)).settings().cooldownMs, 1_800_000);
 });
 
+test('workflow settings default on, persist, and migrate older governance files', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'skill-governance-workflow-'));
+  t.after(() => rm(directory, { recursive: true }));
+  const path = join(directory, 'governance.json');
+  await writeFile(path, JSON.stringify({ version: 1, owner: 'fixture', revision: 2, runs: [], shadows: [], settings: {
+    mode: 'auto', maxTurns: 10, maxToolCalls: 10, cooldownMs: 900000, maxFailures: 3,
+    correctionWords: ['correction'], provider: '', model: '', maxDurationMs: 1800000, reviewTimeoutMs: 300000,
+  } }));
+  const governor = await createGovernance({ directory, owner: 'fixture' });
+  assert.equal(governor.settings().workflow.enabled, true);
+  assert.equal(governor.settings().workflow.repeatedThreshold, 3);
+  assert.deepEqual(await governor.update({ revision: 2, workflow: { repeatedThreshold: 2, writeRouting: 'shadow' } }), { status: 'saved', revision: 3 });
+  assert.equal(governor.settings().workflow.repeatedThreshold, 2);
+  assert.equal(governor.settings().workflow.writeRouting, 'shadow');
+  assert.equal((await createGovernance({ directory, owner: 'fixture' })).settings().workflow.repeatedThreshold, 2);
+  assert.deepEqual(await governor.update({ revision: 3, workflow: { repeatedThreshold: 1 } }), { status: 'invalid_settings' });
+});
+
+test('workflow attempts persist and prefer completed evidence over retries', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'skill-governance-attempts-'));
+  t.after(() => rm(directory, { recursive: true }));
+  const governor = await createGovernance({ directory, owner: 'fixture' });
+  const base = { attemptId: 'attempt-1', status: 'failed', outcomeEvidence: [], representative: { goal: 'check', goalWords: ['check'] } };
+  assert.equal((await governor.recordWorkflowAttempt(base)).status, 'workflow_attempt_recorded');
+  assert.equal((await governor.recordWorkflowAttempt({ ...base, status: 'completed', outcomeEvidence: [{ seq: 1 }] })).status, 'workflow_attempt_recorded');
+  assert.equal(governor.workflowAttempts()[0].status, 'completed');
+  assert.equal((await createGovernance({ directory, owner: 'fixture' })).workflowAttempts()[0].status, 'completed');
+});
+
 test('settings and runtime expose the same review limits and accept the same values', async t => {
   const directory = await mkdtemp(join(tmpdir(), 'skill-governance-contract-'));
   t.after(() => rm(directory, { recursive: true }));
   const governor = await createGovernance({ directory, owner: 'fixture' });
-  const { mode, correctionWords, provider, model, revision, modes, effectiveMode, writeConnection, ...storedLimits } = governor.settings();
+  const { mode, correctionWords, provider, model, revision, modes, effectiveMode, writeConnection, workflow, ...storedLimits } = governor.settings();
+  assert.equal(workflow.enabled, true);
   const policyLimits = projectReviewPolicy(undefined).limits;
   assert.deepEqual(storedLimits, policyLimits);
 

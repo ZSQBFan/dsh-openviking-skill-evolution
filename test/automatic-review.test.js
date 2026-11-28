@@ -46,8 +46,9 @@ test('DSH adapter uses zero-tool ctx.llm.stream contract', async () => {
     provider: 'fixture-provider', model: 'fixture-model', sessionId: 's1',
     llm: { stream: async options => { request = options; return (async function* () { yield { type: 'text-delta', text: JSON.stringify({ decision: 'approve', reason: 'ok', evidence: [{ seq: 1, kind: 'x' }] }) }; })(); } },
   });
-  const output = await adapter({ packet: [{ seq: 1, type: 'x' }], signal: new AbortController().signal });
+  const output = await adapter({ packet: [{ seq: 1, type: 'x' }], workflow: { signal: { repeated: true, successCount: 3 } }, signal: new AbortController().signal });
   assert.match(output, /approve/);
+  assert.match(request.messages[0].content[0].text, /"repeated":true/);
   assert.equal(request.temperature, 0);
   assert.equal(request.tools, undefined);
   assert.equal(request.purpose, 'automatic-review');

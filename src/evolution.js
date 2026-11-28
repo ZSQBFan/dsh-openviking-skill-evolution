@@ -11,15 +11,23 @@ import { createGovernance } from './governance.js';
 import { createNativeConnectionResolver } from './native-identity.js';
 import { memoryConnectionStatus, memoryLinkProjection, memoryLinkStatus } from './memory-link.js';
 import { applyCreateDiff, applySkillDiff, buildCreateDiff, buildReplacementDiff, listReviewCandidates, review } from './review.js';
+import { extractWorkflowEvidence, groupWorkflowEvidence, workflowOrigin } from './workflow-evidence.js';
+import { createOpenVikingAdapter } from './ov-adapter.js';
+import { resolveWorkflowCoverage } from './workflow-routing.js';
 
 const digest = value => createHash('sha256').update(value).digest('hex');
 const sessionKey = session => String(session.id);
 const eligible = session => session?.header?.origin !== 'subagent';
 const automaticEvidence = {
-  key: 'openviking-skill-evolution/automatic-evidence', stateVersion: 1,
+  key: 'openviking-skill-evolution/automatic-evidence', stateVersion: 2,
   init: (_header, inheritedEventCount) => ({ inheritedEventCount, events: [] }),
   apply(state, event) {
+    if (!state.origin) {
+      const origin = workflowOrigin(event);
+      if (origin) state = { ...state, origin };
+    }
     if (event.seq < state.inheritedEventCount || !/^(user\/message|assistant\/message|turn\/|tool\/|interruption|session\/interrupted|abort|error|failure)/.test(event.type)) return state;
+    if (event.type === 'turn/end' && event.data?.reason?.kind === 'forked') return state;
     return { ...state, events: [...state.events, event].slice(-1024) };
   },
 };
@@ -52,6 +60,46 @@ function reviewBases(state) {
   return bases;
 }
 
+function workflowBases(candidates) {
+  let remaining = 16 * 1024;
+  return candidates.map(({ uri, body, files }) => {
+    const base = { uri, sha256: digest(body), bodyExcerpt: '', truncated: false, support: [], supportIncomplete: false };
+    // Reserve space for each candidate, even when a preceding package has large attachments.
+    const budget = Math.min(4096, Math.floor(remaining / candidates.length));
+    let used = 0;
+    const take = (text, limit) => {
+      let result = '';
+      for (const line of text.match(/[^\n]*\n|[^\n]+$/g) ?? []) {
+        const bytes = Buffer.byteLength(JSON.stringify(line));
+        if (used + bytes > limit) break;
+        result += line;
+        used += bytes;
+      }
+      return result;
+    };
+    const definition = body.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n/, '');
+    base.bodyExcerpt = take(definition, budget);
+    base.truncated = base.bodyExcerpt.length !== definition.length;
+    for (const [path, encoded] of Object.entries(files)) {
+      const bytes = Buffer.from(encoded, 'base64');
+      if (bytes.length > budget || used + path.length > budget || base.support.length >= 8) {
+        base.supportIncomplete = true;
+        continue;
+      }
+      let text;
+      try { text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes); }
+      catch { base.supportIncomplete = true; continue; }
+      if (text.includes('\0')) { base.supportIncomplete = true; continue; }
+      used += path.length;
+      const excerpt = take(text, budget);
+      if (excerpt.length !== text.length) base.supportIncomplete = true;
+      if (excerpt) base.support.push({ path, sha256: digest(bytes), excerpt });
+    }
+    remaining -= used;
+    return base;
+  });
+}
+
 function compileReviewOperation(operation, state) {
   if (!operation || !isSkillUri(operation.uri)) return operation;
   if (operation.action === 'create' && (Object.hasOwn(operation, 'body') || Object.hasOwn(operation, 'description'))) {
@@ -80,8 +128,7 @@ function validateProposal(proposal, state, belongs) {
   return proposal;
 }
 
-function bindProposal(output, packet, state, sessionId, belongs) {
-  const parsed = parseReviewerOutput(output);
+function bindProposal(parsed, packet, state, sessionId, belongs) {
   const seen = new Map(packet.map(event => [event.seq, event.type]));
   if (!parsed.evidence.every(item => seen.get(item.seq) === item.kind)) throw Error('reviewer_evidence_uncommitted');
   if (parsed.decision !== 'approve') return null;
@@ -151,6 +198,26 @@ export async function mountEvolution(ctx, options, evidence) {
       .reduce((policy, event) => automaticReviewProjection(policy, event, settings), undefined);
   }
 
+  function workflowFor(session, settings) {
+    if (!settings.workflow?.enabled) return undefined;
+    const sessionId = sessionKey(session);
+    const runtime = ctx.get('openvikingMemory');
+    const linked = memoryLinkStatus(session, undefined, runtime);
+    const native = runtime?.states?.get?.(session.id)?.config;
+    const workflowScope = options.owner ? 'current-project'
+      : linked.state === 'linked' && linked.peerId && native?.user
+        ? digest(JSON.stringify([runtime.config?.baseUrl ?? runtime.config?.endpoint, native.account, native.user, linked.peerId]))
+        : `session:${sessionId}`;
+    const projected = automatic.stateOf(session);
+    const current = extractWorkflowEvidence(projected.events, { sessionId, scope: workflowScope, origin: projected.origin });
+    const attempts = [...governance.workflowAttempts().reverse()
+      .filter(item => item.scope === current.scope && item.attemptId !== current.attemptId), current];
+    const groups = groupWorkflowEvidence(attempts, { threshold: settings.workflow.repeatedThreshold });
+    const group = groups.find(item => item.attempts.some(attempt => attempt.attemptId === current.attemptId));
+    const currentWithWorkflow = Object.freeze({ ...current, workflowId: group?.workflowId });
+    return { current: currentWithWorkflow, groupCount: groups.length, signal: group?.signal };
+  }
+
   async function run(agent, source, requestedSignal) {
     const session = agent?.session;
     if (!session || !eligible(session)) return { status: 'no_session' };
@@ -158,6 +225,7 @@ export async function mountEvolution(ctx, options, evidence) {
     const config = governance.settings();
     const previous = seen.get(sessionId);
     const policy = policyFor(session, config, previous);
+    const workflow = workflowFor(session, config);
     const snapshot = evidence.stateOf(session);
     const seq = policy?.lastSeq ?? snapshot.evidence.at(-1)?.seq ?? -1;
     if (config.mode === 'off') return { status: 'disabled' };
@@ -207,18 +275,55 @@ export async function mountEvolution(ctx, options, evidence) {
           outcome = { status: 'no_change' };
           return outcome;
         }
-        const bases = reviewBases(snapshot);
         const active = await governance.connection();
         const owner = options.owner ?? active?.owner;
-        evidenceBytes = Buffer.byteLength(JSON.stringify({ events: packet, bases, owner }));
+        let reviewState = snapshot;
+        const repeated = source === 'automatic' && workflow?.current.status === 'completed' && workflow.signal?.repeated === true;
+        let catalog;
+        if (repeated && config.mode !== 'shadow' && config.workflow.writeRouting === 'auto') {
+          const reader = active?.writer && owner && (active.writer.adapter ?? createOpenVikingAdapter({
+            ...active.writer, managedUri: `viking://user/${owner}/skills/workflow-index/SKILL.md`,
+          }));
+          const loaded = reviewBases(snapshot).map(base => base.uri);
+          const { goal, deliverable, actions } = workflow.current.representative;
+          const query = [goal, deliverable, ...actions.slice(0, 12)].filter(Boolean).join(' ').slice(0, 700);
+          try {
+            catalog = await reader?.searchWorkflow?.(query, { loaded, limit: config.workflow.semanticCandidateLimit, signal });
+          } catch {
+            signal.throwIfAborted();
+          }
+          signal.throwIfAborted();
+          if (!catalog?.complete || active.current?.() === false) {
+            outcome = { status: 'needs_review', reason: 'workflow_catalog_unverified' };
+            return outcome;
+          }
+          const candidates = catalog.candidates.map(item => ({ type: 'tool/result', ...item, seq }));
+          reviewState = { ...snapshot, evidence: [...snapshot.evidence, ...candidates.reverse()] };
+        }
+        const bases = catalog ? workflowBases(catalog.candidates) : reviewBases(reviewState);
+        const workflowContext = repeated ? { repeated: true, successCount: workflow.signal.successCount,
+          threshold: workflow.signal.threshold, ...(catalog && { catalogSize: catalog.candidates.length }) } : undefined;
+        evidenceBytes = Buffer.byteLength(JSON.stringify({ events: packet, bases, owner, ...(workflowContext && { workflow: workflowContext }) }));
         trace = createReviewStreamTrace();
         traceId = randomUUID();
         stage = 'stream';
         const reviewer = createDshReviewAdapter({ llm, provider, model, sessionId });
-        const output = await reviewer({ packet, bases, owner, signal, onChunk: trace.onChunk });
+        const output = await reviewer({ packet, bases, owner, workflow: workflowContext, signal, onChunk: trace.onChunk });
         signal.throwIfAborted();
         stage = 'validate';
-        proposal = bindProposal(output, packet, snapshot, sessionId, uri => governance.belongs(uri, active));
+        const parsed = parseReviewerOutput(output, { catalog: Boolean(catalog) });
+        proposal = bindProposal(parsed, packet, reviewState, sessionId, uri => governance.belongs(uri, active));
+        if (catalog) {
+          outcome = resolveWorkflowCoverage(bases, parsed.coverage, proposal, owner);
+          if (outcome) return outcome;
+          if (active.current?.() === false) {
+            outcome = { status: 'needs_review', reason: 'workflow_catalog_unverified' };
+            return outcome;
+          }
+        } else if (repeated && proposal) {
+          outcome = { status: 'needs_review', reason: 'workflow_catalog_unverified' };
+          return outcome;
+        }
       }
       if (proposal) stage = 'submit';
       outcome = proposal ? await submitProposal(proposal, config, signal, 'created_by_review') : { status: 'no_change' };
@@ -279,11 +384,18 @@ export async function mountEvolution(ctx, options, evidence) {
       return curator.loaded({ uri: read.uri, sessionId: id, seq: event.seq, at: Date.now() });
     });
     if (event.type === 'turn/end' && settings.mode !== 'off') {
-      background(() => {
+      background(async () => {
+        let workflow;
+        if (settings.workflow?.enabled) {
+          workflow = workflowFor(session, settings);
+          await governance.recordWorkflowAttempt(workflow.current);
+          workflow = workflowFor(session, settings);
+        }
         const state = policyFor(session, settings, seen.get(id));
         const now = Date.now();
         const startedAt = state?.committedEvidence.find(event => Number.isSafeInteger(event.time) && event.time > 0)?.time ?? now;
-        if (projectReviewPolicy(state, settings, now, startedAt).schedule && (queued.has(id) || queued.size < 16)) {
+        const schedule = projectReviewPolicy(state, settings, now, startedAt).schedule || workflow?.signal?.repeated === true;
+        if (schedule && (queued.has(id) || queued.size < 16)) {
           queued.set(id, true);
           drain();
         }
@@ -333,6 +445,7 @@ export async function mountEvolution(ctx, options, evidence) {
       },
       async submit(agent, input, signal) {
         const session = agent?.session;
+
         if (!session || !eligible(session)) return { status: 'no_session' };
         const config = governance.settings();
         if (config.mode === 'off') return { status: 'disabled' };
@@ -407,8 +520,12 @@ export async function mountEvolution(ctx, options, evidence) {
       const agent = sessionId && (ctx.get('agents')?.get(sessionId) ?? agentById.get(sessionId));
       const session = agent?.session;
       const history = governance.history();
+       const workflow = session ? workflowFor(session, settings) : undefined;
       return { status: { state: running ? 'running' : settings.mode === 'off' ? 'disabled' : 'idle', mode: settings.mode,
         sessionId: running?.sessionId ?? selected, lastRun: history[0]?.at }, settings, history,
+       workflow: { enabled: settings.workflow?.enabled === true, attemptCount: governance.workflowAttempts().length, groupCount: workflow?.groupCount ?? 0,
+         signal: workflow?.signal && { repeated: workflow.signal.repeated, successCount: workflow.signal.successCount,
+            failureCount: workflow.signal.failureCount, unknownCount: workflow.signal.unknownCount } },
       proposals: await governance.proposals(active, curator.isArchived), preservedVersions: await governance.preservedVersions(active), ...skillState,
       memory: {
          connection: memoryConnectionStatus(runtime),
