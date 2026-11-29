@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { isAbsolute, join } from 'node:path';
-import { createApprovalService, needsLegacyCreateVerification, saveState, verificationProgress } from './approval.js';
+import { createApprovalService, saveState, verificationDueAt, verificationProgress } from './approval.js';
 import { invalidReviewLimit, REVIEW_DEFAULTS } from './automatic-review.js';
 import { WORKFLOW_DEFAULTS } from './workflow-evidence.js';
 import { isSkillUri } from './evidence.js';
@@ -118,10 +118,12 @@ export async function createGovernance({ directory, owner, writer, resolveConnec
     return active.writer.adapter ?? createOpenVikingAdapter({ ...active.writer, managedUri: uri });
   }
   let wakeVerification = () => {};
+  const recoverOutstanding = () => state.settings.mode === 'auto';
   function service(uri, active) {
     const adapter = adapterFor(uri, active);
     if (!adapter) return null;
-    return createApprovalService({ directory: active.versions, managedUri: uri, adapter, onVerificationDue: nextAt => wakeVerification(nextAt) });
+    return createApprovalService({ directory: active.versions, managedUri: uri, adapter, recoverOutstanding,
+      onVerificationDue: nextAt => wakeVerification(nextAt) });
   }
   async function records(active) {
     if (!active?.writer) return [];
@@ -135,8 +137,7 @@ export async function createGovernance({ directory, owner, writer, resolveConnec
     signal?.throwIfAborted();
     const active = await connection();
     if (!active?.writer || active.current?.() === false) return Infinity;
-    const due = (await records(active)).filter(record => needsLegacyCreateVerification(record) ||
-      (verificationProgress(record)?.nextAt ?? Infinity) <= Date.now());
+    const due = (await records(active)).filter(record => verificationDueAt(record, recoverOutstanding()) <= Date.now());
     for (const { proposal } of due) {
       signal?.throwIfAborted();
       if (active.current?.() === false) return Infinity;
@@ -147,7 +148,7 @@ export async function createGovernance({ directory, owner, writer, resolveConnec
       }
     }
     return (await records(active)).reduce((next, record) =>
-      Math.min(next, verificationProgress(record)?.nextAt ?? Infinity), Infinity);
+      Math.min(next, verificationDueAt(record, recoverOutstanding())), Infinity);
   }
   function startVerification({ signal, onVerified, onError } = {}) {
     let timer, scheduledAt = Infinity, running = false, stopped = false, pendingAt = Infinity;
@@ -222,6 +223,9 @@ export async function createGovernance({ directory, owner, writer, resolveConnec
         next.settings = candidate;
         next.revision++;
         return { status: 'saved', revision: next.revision };
+      }).then(result => {
+        if (result.status === 'saved' && recoverOutstanding()) wakeVerification(Date.now());
+        return result;
       });
     },
     submit,

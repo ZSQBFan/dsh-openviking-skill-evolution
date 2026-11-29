@@ -36,8 +36,8 @@ async function fixture(t, start = initial) {
     async verifyIndex(_, value) { f.indexes.push(value); return true; },
     async verifyAbsent() { f.indexes.push(null); return true; },
   };
-  f.service = () => createApprovalService({ directory: join(directory, 'versions'), managedUri: uri, adapter });
-  f.governance = () => createGovernance({ directory, owner: 'fixture', writer: { adapter } });
+  f.service = options => createApprovalService({ directory: join(directory, 'versions'), managedUri: uri, adapter, ...options });
+  f.governance = settings => createGovernance({ directory, owner: 'fixture', writer: { adapter }, settings });
   f.ledger = join(directory, 'versions', 'approvals.json');
   f.record = async () => JSON.parse(await readFile(f.ledger, 'utf8')).records[0];
   return f;
@@ -75,6 +75,62 @@ test('409 readback follows four durable deadlines and manual verify never reopen
   assert.equal(f.reads, afterInitial + 4);
   assert.equal((await f.service().verify({ id: vote.id })).status, 'write_unconfirmed');
   assert.deepEqual((await f.record()).verification, exhausted.verification);
+  assert.deepEqual(f.writes, ['replace']);
+});
+
+test('auto mode keeps rechecking an inconclusive write after the four fast attempts', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 100_000 });
+  const f = await fixture(t);
+  const s = f.service({ recoverOutstanding: () => true });
+  const vote = await stage(s, patch);
+  f.read = () => { if (f.writes.length) throw conflict409(); return f.live; };
+  assert.equal((await s.approve(vote)).status, 'write_unconfirmed');
+  for (const offset of [2_000, 5_000, 15_000, 30_000]) {
+    t.mock.timers.setTime(100_000 + offset);
+    assert.equal((await s.verify({ id: vote.id, automatic: true })).status, 'write_unconfirmed');
+  }
+  assert.deepEqual((await f.record()).verification, { attempts: 4, nextAt: 430_000 });
+  const reads = f.reads;
+  t.mock.timers.setTime(429_999);
+  await s.verify({ id: vote.id, automatic: true });
+  assert.equal(f.reads, reads);
+  t.mock.timers.setTime(430_000);
+  assert.equal((await s.verify({ id: vote.id, automatic: true })).status, 'write_unconfirmed');
+  assert.deepEqual((await f.record()).verification, { attempts: 4, nextAt: 730_000 });
+  assert.equal((await f.record()).history.filter(event => event.status === 'write_unconfirmed').length, 1);
+  f.read = undefined;
+  t.mock.timers.setTime(730_000);
+  assert.equal((await s.verify({ id: vote.id, automatic: true })).status, 'applied');
+  assert.equal((await f.record()).verification, undefined);
+  assert.deepEqual(f.writes, ['replace']);
+});
+
+test('switching to auto wakes recovery for older exhausted writes without reapproving them', async t => {
+  const f = await fixture(t);
+  const s = f.service();
+  const vote = await stage(s, patch);
+  f.read = () => { if (f.writes.length) throw conflict409(); return f.live; };
+  assert.equal((await s.approve(vote)).status, 'write_unconfirmed');
+  const exhausted = await f.record();
+  exhausted.verification = { attempts: 4, nextAt: null };
+  await writeFile(f.ledger, JSON.stringify({ version: 1, records: [exhausted] }));
+  f.read = undefined;
+  const governor = await f.governance({ mode: 'approval' });
+  const verified = Promise.withResolvers();
+  const stop = governor.startVerification({ onVerified: verified.resolve, onError: verified.reject });
+  const keepAlive = new AbortController();
+  try {
+    await delay(30);
+    assert.equal((await f.record()).status, 'applying');
+    assert.equal((await governor.update({ revision: 0, mode: 'auto' })).status, 'saved');
+    const proposal = await Promise.race([verified.promise, delay(1_000, undefined, { signal: keepAlive.signal })
+      .then(() => assert.fail('exhausted write was not rechecked'))]);
+    assert.equal(proposal.proposalId, vote.id);
+  } finally {
+    keepAlive.abort();
+    stop();
+  }
+  assert.equal((await f.record()).status, 'applied');
   assert.deepEqual(f.writes, ['replace']);
 });
 

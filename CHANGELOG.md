@@ -1,9 +1,10 @@
 # Changelog
 
-## 0.3.0-beta.1
+## 0.3.0
 
 - Begin cross-task workflow evidence, semantic grouping, repeated-signal and write-before-create routing implementation.
 - Keep the new workflow path enabled by default with deterministic fallback to existing review governance.
+- In automatic mode, recheck outstanding write results every five minutes after the fast retries. Resume older unconfirmed writes without repeating the write.
 
 ## 0.2.10
 
