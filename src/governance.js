@@ -1,8 +1,9 @@
 import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { isAbsolute, join } from 'node:path';
-import { createApprovalService, needsLegacyCreateVerification, saveState, verificationProgress } from './approval.js';
+import { createApprovalService, saveState, verificationDueAt, verificationProgress } from './approval.js';
 import { invalidReviewLimit, REVIEW_DEFAULTS } from './automatic-review.js';
+import { WORKFLOW_DEFAULTS } from './workflow-evidence.js';
 import { isSkillUri } from './evidence.js';
 import { createOpenVikingAdapter } from './ov-adapter.js';
 import { normalizeOvRequest, reviewStreamErrorCode } from './review-errors.js';
@@ -13,11 +14,27 @@ const MAX_HISTORY = 200;
 const LEGACY_COOLDOWN_MS = 30 * 60_000;
 const HEX = /^[a-f0-9]{64}$/;
 const settingsDefaults = { ...REVIEW_DEFAULTS, mode: 'auto',
-  correctionWords: ['技能纠正', '技能经验', 'instead', 'actually', 'correction'], provider: '', model: '' };
+  correctionWords: ['技能纠正', '技能经验', 'instead', 'actually', 'correction'], provider: '', model: '',
+  workflow: { ...WORKFLOW_DEFAULTS } };
 const SETTING_FIELDS = Object.keys(settingsDefaults);
+const WORKFLOW_ROUTING = new Set(['auto', 'shadow']);
+const WORKFLOW_UNCERTAINTY = new Set(['hold', 'review']);
+
+function validWorkflowSettings(input = {}) {
+  return input && typeof input === 'object' && !Array.isArray(input) &&
+    typeof input.enabled === 'boolean' &&
+    Number.isSafeInteger(input.repeatedThreshold) && input.repeatedThreshold >= 2 && input.repeatedThreshold <= 100 &&
+    Number.isSafeInteger(input.semanticCandidateLimit) && input.semanticCandidateLimit >= 1 && input.semanticCandidateLimit <= 100 &&
+    Number.isSafeInteger(input.maxAttemptsPerReview) && input.maxAttemptsPerReview >= 1 && input.maxAttemptsPerReview <= 1000 &&
+    WORKFLOW_ROUTING.has(input.writeRouting) && WORKFLOW_UNCERTAINTY.has(input.uncertainPolicy);
+}
+
+function mergeSettings(input = {}) {
+  return { ...settingsDefaults, ...input, workflow: { ...WORKFLOW_DEFAULTS, ...(input.workflow ?? {}) } };
+}
 
 function validSettings(input) {
-  return MODES.includes(input.mode) && !invalidReviewLimit(input) &&
+  return MODES.includes(input.mode) && !invalidReviewLimit(input) && validWorkflowSettings(input.workflow) &&
     Array.isArray(input.correctionWords) && input.correctionWords.length <= 30 &&
     input.correctionWords.every(word => typeof word === 'string' && word.trim() && word.length <= 60) &&
     ['provider', 'model'].every(key => typeof input[key] === 'string' && input[key].length <= 120 && !/[\r\n]/.test(input[key]));
@@ -33,25 +50,26 @@ export async function createGovernance({ directory, owner, writer, resolveConnec
   const belongs = (uri, active) => belongsTo(uri, owner ?? active?.owner);
   const modes = MODES;
   const path = join(directory, 'governance.json');
-  const initialSettings = { ...settingsDefaults,
-    ...Object.fromEntries(SETTING_FIELDS.filter(key => Object.hasOwn(settings ?? {}, key)).map(key => [key, settings[key]])) };
+  const initialSettings = mergeSettings(settings);
   if (!validSettings(initialSettings) || !modes.includes(initialSettings.mode)) throw Error('Invalid review settings or write mode');
   let state;
   try { state = JSON.parse(await readFile(path, 'utf8')); }
   catch (error) {
     if (error.code !== 'ENOENT') throw error;
     state = { version: 1, owner, revision: 0, cooldownDefaultMigrated: true,
-      settings: initialSettings, runs: [], durableRuns: [], shadows: [], hiddenProposalIds: [] };
+      settings: initialSettings, runs: [], durableRuns: [], shadows: [], hiddenProposalIds: [], workflowAttempts: [] };
   }
-  state.settings = {
+  state.settings = mergeSettings({
     maxDurationMs: initialSettings.maxDurationMs,
     reviewTimeoutMs: initialSettings.reviewTimeoutMs,
     ...state.settings,
-  };
+  });
   if (state.version !== 1 || state.owner !== owner || !validSettings(state.settings) || !Array.isArray(state.runs) ||
       (state.durableRuns !== undefined && !Array.isArray(state.durableRuns)) ||
       (state.hiddenProposalIds !== undefined && (!Array.isArray(state.hiddenProposalIds) ||
-        state.hiddenProposalIds.some(id => typeof id !== 'string')))) {
+        state.hiddenProposalIds.some(id => typeof id !== 'string'))) ||
+      (state.workflowAttempts !== undefined && (!Array.isArray(state.workflowAttempts) ||
+        state.workflowAttempts.some(item => !item || typeof item.attemptId !== 'string')))) {
     throw Error('Invalid persisted governance state');
   }
   let changed = false;
@@ -64,6 +82,7 @@ export async function createGovernance({ directory, owner, writer, resolveConnec
   }
   if (!Array.isArray(state.durableRuns)) { state.durableRuns = [...state.runs]; changed = true; }
   if (!Array.isArray(state.hiddenProposalIds)) { state.hiddenProposalIds = []; changed = true; }
+  if (!Array.isArray(state.workflowAttempts)) { state.workflowAttempts = []; changed = true; }
   const runs = await backfillReviewRuns(directory, state.runs);
   const durableRuns = await backfillReviewRuns(directory, state.durableRuns);
   if (runs !== state.runs) { state.runs = runs; changed = true; }
@@ -99,10 +118,12 @@ export async function createGovernance({ directory, owner, writer, resolveConnec
     return active.writer.adapter ?? createOpenVikingAdapter({ ...active.writer, managedUri: uri });
   }
   let wakeVerification = () => {};
+  const recoverOutstanding = () => state.settings.mode === 'auto';
   function service(uri, active) {
     const adapter = adapterFor(uri, active);
     if (!adapter) return null;
-    return createApprovalService({ directory: active.versions, managedUri: uri, adapter, onVerificationDue: nextAt => wakeVerification(nextAt) });
+    return createApprovalService({ directory: active.versions, managedUri: uri, adapter, recoverOutstanding,
+      onVerificationDue: nextAt => wakeVerification(nextAt) });
   }
   async function records(active) {
     if (!active?.writer) return [];
@@ -116,8 +137,7 @@ export async function createGovernance({ directory, owner, writer, resolveConnec
     signal?.throwIfAborted();
     const active = await connection();
     if (!active?.writer || active.current?.() === false) return Infinity;
-    const due = (await records(active)).filter(record => needsLegacyCreateVerification(record) ||
-      (verificationProgress(record)?.nextAt ?? Infinity) <= Date.now());
+    const due = (await records(active)).filter(record => verificationDueAt(record, recoverOutstanding()) <= Date.now());
     for (const { proposal } of due) {
       signal?.throwIfAborted();
       if (active.current?.() === false) return Infinity;
@@ -128,7 +148,7 @@ export async function createGovernance({ directory, owner, writer, resolveConnec
       }
     }
     return (await records(active)).reduce((next, record) =>
-      Math.min(next, verificationProgress(record)?.nextAt ?? Infinity), Infinity);
+      Math.min(next, verificationDueAt(record, recoverOutstanding())), Infinity);
   }
   function startVerification({ signal, onVerified, onError } = {}) {
     let timer, scheduledAt = Infinity, running = false, stopped = false, pendingAt = Infinity;
@@ -195,11 +215,17 @@ export async function createGovernance({ directory, owner, writer, resolveConnec
     update(input) {
       return mutate(next => {
         if (input.revision !== next.revision) return { status: 'settings_conflict' };
-        const candidate = { ...next.settings, ...Object.fromEntries(SETTING_FIELDS.filter(key => Object.hasOwn(input, key)).map(key => [key, input[key]])) };
+        const updates = Object.fromEntries(SETTING_FIELDS.filter(key => key !== 'workflow' && Object.hasOwn(input, key))
+          .map(key => [key, input[key]]));
+        const candidate = mergeSettings({ ...next.settings, ...updates,
+          ...(Object.hasOwn(input, 'workflow') && { workflow: { ...next.settings.workflow, ...input.workflow } }) });
         if (!validSettings(candidate) || !modes.includes(candidate.mode)) return { status: 'invalid_settings' };
         next.settings = candidate;
         next.revision++;
         return { status: 'saved', revision: next.revision };
+      }).then(result => {
+        if (result.status === 'saved' && recoverOutstanding()) wakeVerification(Date.now());
+        return result;
       });
     },
     submit,
@@ -229,6 +255,33 @@ export async function createGovernance({ directory, owner, writer, resolveConnec
     },
     history: () => structuredClone(state.runs).reverse(),
     durableHistory: () => structuredClone(state.durableRuns ?? state.runs).reverse(),
+    workflowAttempts: () => structuredClone(state.workflowAttempts ?? []).reverse(),
+    recordWorkflowAttempt(attempt) {
+      return mutate(next => {
+        if (!attempt || typeof attempt.attemptId !== 'string' || !attempt.attemptId ||
+            !['completed', 'failed', 'unknown', 'in_progress'].includes(attempt.status)) {
+          return { status: 'invalid_workflow_attempt' };
+        }
+        const rank = value => value?.status === 'completed' && value.outcomeEvidence?.length ? 3
+          : value?.status === 'failed' ? 2 : 1;
+        const existing = next.workflowAttempts.findIndex(item => item.attemptId === attempt.attemptId);
+        const previous = next.workflowAttempts[existing];
+        const before = previous?.outcomeEvidence?.at(-1);
+        const after = attempt.outcomeEvidence?.at(-1);
+        const laterAcceptance = before && after && before.sessionId && before.sessionId === after.sessionId &&
+          Number.isSafeInteger(after.seq) && after.seq > before.seq && after.type === 'user/message';
+        if (previous && rank(previous) > rank(attempt) && !laterAcceptance) {
+          return { status: 'workflow_attempt_ignored', attemptId: attempt.attemptId };
+        }
+        const sessionIds = [...new Set([...(previous?.sessionIds ?? []), ...(attempt.sessionIds ?? [])])].slice(-32);
+        const refs = new Map([...(previous?.eventRefs ?? []), ...(attempt.eventRefs ?? [])]
+          .map(ref => [JSON.stringify([ref.sessionId, ref.seq]), ref]));
+        const item = { ...attempt, sessionIds, eventRefs: [...refs.values()].slice(-160), recordedAt: new Date().toISOString() };
+        next.workflowAttempts = [...next.workflowAttempts.filter(value => value.attemptId !== attempt.attemptId &&
+          !sessionIds.some(id => value.attemptId === `session:${id}`)), item].slice(-256);
+        return { status: 'workflow_attempt_recorded', attemptId: attempt.attemptId };
+      });
+    },
     async clearHistory(input = {}) {
       if (input?.confirm !== true) return { status: 'invalid_confirm', count: 0 };
       return mutate(next => {

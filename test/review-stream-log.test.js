@@ -10,7 +10,7 @@ import { mountEvolution } from '../src/evolution.js';
 import { createGovernance } from '../src/governance.js';
 import { createOpenVikingAdapter } from '../src/ov-adapter.js';
 
-async function fixture(t, chunks, { evidence = [], onRequest, settings = {}, events: eventFixture, agents = [],
+async function fixture(t, chunks, { evidence = [], onRequest, settings = {}, events: eventFixture, agents = [], sessionEvents,
   sessionRoute = { provider: 'session-provider', model: 'session-model' },
   expectedRoute = { provider: 'fixture-provider', model: 'fixture-model' }, writer } = {}) {
   const directory = await mkdtemp(join(tmpdir(), 'skill-review-log-'));
@@ -36,7 +36,13 @@ async function fixture(t, chunks, { evidence = [], onRequest, settings = {}, eve
       if (name === 'llm') return llm;
       if (name === 'agents') return { list: () => agents };
     },
-    sessionProjections: { async register(p) { return { stateOf: () => p.key.endsWith('/automatic-evidence') ? { events } : {} }; } },
+    sessionProjections: { async register(p) {
+      return { stateOf: session => {
+        if (!p.key.endsWith('/automatic-evidence')) return {};
+        if (!sessionEvents) return { events };
+        return sessionEvents[session.id].reduce(p.apply, p.init(session.header, session.inheritedEventCount ?? 0));
+      } };
+    } },
   };
   const mount = () => mountEvolution(ctx, { directory, owner: 'fixture', writer, settings: {
     mode: 'shadow', provider: 'fixture-provider', model: 'fixture-model', ...settings,
@@ -53,6 +59,62 @@ async function readTrace(directory) {
   assert.doesNotMatch(raw, /PRIVATE_/);
   return JSON.parse(raw);
 }
+
+test('turn completion records default-on workflow evidence without extra remote calls', async t => {
+  const events = [
+    { type: 'user/message', seq: 1, data: { text: 'verify plugin installation' }, text: 'verify plugin installation' },
+    { type: 'tool/call', seq: 2, data: { name: 'shell', arguments: '{}' } },
+    { type: 'tool/result', seq: 3, data: { name: 'shell', message: { isError: false, text: 'version ok' } } },
+    { type: 'user/message', seq: 4, data: { source: { kind: 'user' }, text: '验收通过' } },
+    { type: 'turn/end', seq: 5, data: { reason: { kind: 'completed' } } },
+  ];
+  const f = await fixture(t, mixed, { events });
+  await f.mount();
+  f.hooks['session/event'](f.agent.session, events.at(-1));
+  await new Promise(resolve => setTimeout(resolve, 100));
+  const state = JSON.parse(await readFile(join(f.directory, 'governance.json'), 'utf8'));
+  assert.equal(state.workflowAttempts.length, 1);
+  assert.equal(state.workflowAttempts[0].status, 'completed');
+  assert.match(state.workflowAttempts[0].workflowId, /^workflow:/);
+  assert.deepEqual(state.workflowAttempts[0].representative.toolSequence, ['shell']);
+});
+
+test('fork and replay share an attempt without counting inherited acceptance', async t => {
+  const start = { type: 'user/message', seq: 0, time: 100, data: { source: { kind: 'user' }, text: 'Verify the installation report' } };
+  const accept = seq => ({ type: 'user/message', seq, data: { source: { kind: 'user' }, text: 'Acceptance passed' } });
+  const call = seq => ({ type: 'tool/call', seq, data: { name: 'shell' } });
+  const end = seq => ({ type: 'turn/end', seq, data: { reason: { kind: 'completed' } } });
+  const parent = [start, call(1), accept(2), end(3)];
+  const child = [...structuredClone(parent), { type: 'session/end-seed', seq: 4, data: { inherited: true } }, end(5)];
+  const independent = [{ ...start, time: 101 }, call(1), accept(2), end(3)];
+  const f = await fixture(t, mixed, { sessionEvents: { parent, child, independent } });
+  await f.mount();
+  const publish = async (id, events, predicate, inheritedEventCount = 0) => {
+    f.hooks['session/event']({ id, inheritedEventCount }, events.at(-1));
+    const deadline = Date.now() + 3000;
+    do {
+      const data = await readFile(join(f.directory, 'governance.json'), 'utf8').catch(error => {
+        if (error.code !== 'ENOENT') throw error;
+      });
+      const attempts = data && JSON.parse(data).workflowAttempts;
+      if (attempts && predicate(attempts)) return attempts;
+      await new Promise(resolve => setTimeout(resolve, 10));
+    } while (Date.now() < deadline);
+    assert.fail(`workflow ledger did not converge for ${id}`);
+  };
+  const [unaccepted] = await publish('child', child, rows => rows.length === 1, 4);
+  assert.equal(unaccepted.status, 'unknown');
+  assert(!unaccepted.eventRefs.some(ref => ref.seq < 4));
+  const [accepted] = await publish('parent', parent, rows => rows[0]?.status === 'completed');
+  assert.equal(accepted.attemptId, unaccepted.attemptId);
+  child.push(call(6), accept(7), end(8));
+  const merged = await publish('child', child, rows => rows[0]?.outcomeEvidence[0]?.sessionId === 'child', 4);
+  assert.equal(merged.length, 1);
+  assert.deepEqual(new Set(merged[0].sessionIds), new Set(['parent', 'child']));
+  const rows = await publish('independent', independent, values => values.length === 2);
+  assert.notEqual(rows[0].attemptId, rows[1].attemptId);
+  assert.equal(rows[0].workflowId, rows[1].workflowId);
+});
 
 test('automatic review logs mixed stream metadata and accepts the valid answer', async t => {
   const f = await fixture(t, mixed);
@@ -86,11 +148,81 @@ test('invalid output logs a stable error code and bounds the event sample', asyn
   assert.equal(trace.omittedEvents, 172);
 });
 
+test('repeated workflow holds before model or writes when catalog lookup fails', async t => {
+  let searches = 0;
+  const writer = { adapter: { async searchWorkflow(query, options) {
+    searches++;
+    assert.match(query, /installation/);
+    assert.equal(options.limit, 8);
+    throw new Error('fixture catalog unavailable');
+  } } };
+  const events = [
+    { type: 'user/message', seq: 1, data: { text: 'verify plugin installation report' } },
+    { type: 'tool/call', seq: 2, data: { name: 'shell' } },
+    { type: 'user/message', seq: 3, data: { text: '验收通过' } },
+  ];
+  const f = await fixture(t, mixed, { events, writer, settings: { mode: 'auto' },
+    onRequest: () => assert.fail('incomplete catalog must stop the workflow before model evaluation') });
+  const { extractWorkflowEvidence } = await import('../src/workflow-evidence.js');
+  const state = await createGovernance({ directory: f.directory, owner: 'fixture', writer });
+  for (const sessionId of ['prior-a', 'prior-b']) {
+    await state.recordWorkflowAttempt(extractWorkflowEvidence(events, { sessionId }));
+  }
+  const { run } = await f.mount();
+  assert.deepEqual(await run(f.agent, 'automatic'), { status: 'needs_review', reason: 'workflow_catalog_unverified' });
+  assert.equal(searches, 1);
+});
+
 const uri = 'viking://user/fixture/skills/demo/SKILL.md';
 const base = '---\r\nname: demo\r\ndescription: Demo\r\n---\r\n\r\nOld instruction.\r\nUnchanged.\r\n';
 const baseSha256 = createHash('sha256').update(base).digest('hex');
 const answer = proposal => [{ type: 'text-delta', text: JSON.stringify({ decision: 'approve', reason: 'Grounded change',
   evidence: [{ seq: 1, kind: 'user/message' }], proposal }) }, { type: 'finish', reason: { kind: 'stop' } }];
+
+test('catalog coverage routes default-on review through no-change, patch, create and hold', async t => {
+  for (const relation of ['complete', 'variant', 'distinct', 'uncertain']) await t.test(relation, async sub => {
+    const { extractWorkflowEvidence } = await import('../src/workflow-evidence.js');
+    const events = [
+      { type: 'user/message', seq: 1, data: { text: 'verify plugin installation report' } },
+      { type: 'tool/call', seq: 2, data: { name: 'shell' } },
+      { type: 'user/message', seq: 3, data: { text: '验收通过' } },
+    ];
+    const created = 'viking://user/fixture/skills/new-method/SKILL.md';
+    const record = { body: base, files: { 'references/steps.txt': Buffer.from('Existing verification step.\n').toString('base64') },
+      metadata: { directories: ['references'], source: null } };
+    const live = new Map([[uri, record]]);
+    const writes = [];
+    const writer = { adapter: {
+      mode: 'isolated-single-writer',
+      async searchWorkflow() { return { complete: true, candidates: [{ uri, ...record }] }; },
+      async read(target) { return live.get(target) ?? null; },
+      async replace(target, next) { writes.push(['patch', target]); live.set(target, next); },
+      async create(target, next) { writes.push(['create', target]); live.set(target, next); },
+      async remove(target) { live.delete(target); },
+      async verifyIndex() { return true; },
+    } };
+    const proposal = relation === 'variant' ? { action: 'patch', uri, baseSha256, reason: 'Verified variant',
+      replacement: { before: ['Old instruction.'], after: ['Old instruction.', 'Recheck the version.'] } }
+      : { action: 'create', uri: created, baseSha256: null, reason: 'Distinct workflow',
+        description: 'A verified method', body: 'Verify installation and save the report.' };
+    const reply = { decision: relation === 'complete' ? 'no_change' : 'approve', reason: 'Grounded change',
+      evidence: [{ seq: 1, kind: 'user/message' }], ...(relation !== 'complete' && { proposal }),
+      coverage: [{ uri, relation, quote: relation === 'uncertain' ? '' : 'Existing verification step.' }] };
+    const f = await fixture(sub, [{ type: 'text-delta', text: JSON.stringify(reply) }], { events, writer, settings: { mode: 'auto' },
+      onRequest: value => {
+        assert.equal(value.workflow.catalogSize, 1);
+        assert.equal(value.bases[0].support[0].excerpt, 'Existing verification step.\n');
+      } });
+    const state = await createGovernance({ directory: f.directory, owner: 'fixture', writer,
+      settings: { provider: 'fixture-provider', model: 'fixture-model' } });
+    for (const sessionId of ['prior-a', 'prior-b']) await state.recordWorkflowAttempt(extractWorkflowEvidence(events, { sessionId }));
+    const { run } = await f.mount();
+    const outcome = await run(f.agent, 'automatic');
+    assert.equal(outcome.status, { complete: 'no_change', variant: 'applied', distinct: 'applied', uncertain: 'needs_review' }[relation], JSON.stringify(outcome));
+    assert.deepEqual(writes, { complete: [], variant: [['patch', uri]], distinct: [['create', created]], uncertain: [] }[relation]);
+    if (relation === 'variant') assert.deepEqual(live.get(uri).files, record.files);
+  });
+});
 
 async function getShadow(f) {
   return JSON.parse(await readFile(join(f.directory, 'governance.json'), 'utf8')).shadows[0];

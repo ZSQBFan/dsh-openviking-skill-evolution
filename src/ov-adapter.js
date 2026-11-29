@@ -76,15 +76,15 @@ export function createOpenVikingAdapter({ origin, managedUri, mode, apiKey, nati
       throw Error('Skill privacy settings are present or could not be ruled out');
     }
   }
-  async function detailOfSkill() {
-    const query = new URLSearchParams({ target_uri: target, level: '2', include_files: 'true', include_integrity: 'true', include_source: 'true' });
-    const detail = await json('skill_detail', `${endpoint}?${query}`);
-    if (detail.root_uri !== packageUri) throw Error('Unexpected skill package');
+  async function detailOfSkill(root = target, name = skill) {
+    const query = new URLSearchParams({ target_uri: root, level: '2', include_files: 'true', include_integrity: 'true', include_source: 'true' });
+    const detail = await json('skill_detail', `/api/v1/skills/${encodeURIComponent(name)}?${query}`);
+    if (detail.root_uri !== `${root}/${name}`) throw Error('Unexpected skill package');
     return detail;
   }
-  async function read(uri) {
-    requireManaged(uri);
-    const detail = await detailOfSkill().catch(error => {
+  async function readPackage(root, name) {
+    const packageUri = `${root}/${name}`;
+    const detail = await detailOfSkill(root, name).catch(error => {
       if (error.status === 404 && error.code === 'NOT_FOUND') return null;
       throw error;
     });
@@ -131,17 +131,53 @@ export function createOpenVikingAdapter({ origin, managedUri, mode, apiKey, nati
       ...(next.metadata.source ? { source_metadata: next.metadata.source } : {}) });
   }
 
-  async function indexedSkills(scope) {
+  async function findSkills(query, scope, limit) {
     const response = await json('skill_search', '/api/v1/skills/find', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ query: skill, target_uri: scope, limit: 20, score_threshold: 0 }),
+      body: JSON.stringify({ query, target_uri: scope, limit, score_threshold: 0 }),
     });
     if (!Array.isArray(response.skills)) throw Error('Unexpected skill index response');
-    return response.skills.filter(item => [managedUri, packageUri].includes(item.root_uri ?? item.uri));
+    return response.skills;
+  }
+
+  async function indexedSkills(scope) {
+    return (await findSkills(skill, scope, 20)).filter(item => [managedUri, packageUri].includes(item.root_uri ?? item.uri));
   }
 
   return {
-    mode, read,
+    mode,
+    read(uri) {
+      requireManaged(uri);
+      return readPackage(target, skill);
+    },
+    async searchWorkflow(query, { limit, loaded = [], signal } = {}) {
+      const scopes = [target, 'viking://agent/skills'];
+      const reads = new Map();
+      const candidate = uri => /^(viking:\/\/(?:user\/[A-Za-z0-9_.-]+|agent)\/skills)\/([A-Za-z0-9_-]{1,64})(?:\/SKILL\.md)?$/.exec(uri ?? '');
+      function add(uri) {
+        const match = candidate(uri);
+        if (!match || !scopes.includes(match[1])) return false;
+        reads.set(`${match[1]}/${match[2]}/SKILL.md`, match.slice(1));
+        return true;
+      }
+      if (!loaded.every(add)) return { complete: false, candidates: [] };
+      for (const scope of scopes) {
+        signal?.throwIfAborted();
+        const hits = await findSkills(query, scope, limit + 1);
+        if (hits.length > limit || !hits.every(hit => add(hit?.skill_md_uri ?? hit?.root_uri ?? hit?.uri))) {
+          return { complete: false, candidates: [] };
+        }
+      }
+      if (reads.size > limit) return { complete: false, candidates: [] };
+      const candidates = [];
+      for (const [uri, [root, name]] of reads) {
+        signal?.throwIfAborted();
+        const snapshot = await readPackage(root, name);
+        if (!snapshot) return { complete: false, candidates: [] };
+        candidates.push({ uri, ...snapshot });
+      }
+      return { complete: true, candidates };
+    },
     matchesCreated(uri, expected, live) {
       requireManaged(uri);
       const source = live.metadata.source;
@@ -184,7 +220,7 @@ export function createOpenVikingAdapter({ origin, managedUri, mode, apiKey, nati
       const body = await upload(next, signal);
       if (!body) return false;
       if (mode === 'native-verified-readback') {
-        const live = await read(uri);
+        const live = await readPackage(target, skill);
         if (!isDeepStrictEqual(live, previous)) throw new SkillSnapshotConflict('Skill changed during archive upload');
         if (signal?.aborted) return false;
       }

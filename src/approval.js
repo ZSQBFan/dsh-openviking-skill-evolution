@@ -13,8 +13,9 @@ const digest = text => createHash('sha256').update(text).digest('hex');
 const hex = /^[a-f0-9]{64}$/;
 const unfinished = new Set(['applying', 'restoring']);
 const verificationDelays = [2_000, 5_000, 15_000, 30_000];
+const backgroundVerificationDelay = 5 * 60_000;
 
-export function needsLegacyCreateVerification(record) {
+function needsLegacyCreateVerification(record) {
   return record.status === 'applying' && record.proposal.action === 'create' && record.before === null &&
     record.verification === undefined && record.history.at(-1)?.status === 'write_unconfirmed';
 }
@@ -25,6 +26,18 @@ export function verificationProgress(record) {
       attempts >= 0 && attempts < verificationDelays.length && Number.isFinite(nextAt)) {
     return { attempts, maxAttempts: verificationDelays.length, nextAt };
   }
+}
+
+export function verificationDueAt(record, recoverOutstanding) {
+  const progress = verificationProgress(record);
+  if (progress) return progress.nextAt;
+  if (needsLegacyCreateVerification(record)) return 0;
+  if (recoverOutstanding && unfinished.has(record.status)) {
+    if (record.verification === undefined) return 0;
+    const { attempts, nextAt } = record.verification;
+    if (attempts === verificationDelays.length) return Number.isFinite(nextAt) ? nextAt : 0;
+  }
+  return Infinity;
 }
 
 function canonical(value) {
@@ -77,7 +90,7 @@ function publicRecord(record) {
   return { status, approvalDigest, proposal, ...(diagnostic && { errorCode: diagnostic.errorCode, diagnostic }) };
 }
 
-export function createApprovalService({ directory, managedUri, adapter, onVerificationDue }) {
+export function createApprovalService({ directory, managedUri, adapter, onVerificationDue, recoverOutstanding = () => false }) {
   if (!isAbsolute(directory) || !isSkillUri(managedUri) || !managedUri.startsWith('viking://user/') ||
       !['atomic-conditional', 'isolated-single-writer', 'native-verified-readback'].includes(adapter?.mode) ||
       !['read', 'replace', 'verifyIndex'].every(key => typeof adapter[key] === 'function')) {
@@ -132,18 +145,25 @@ export function createApprovalService({ directory, managedUri, adapter, onVerifi
     let expected = restoring ? record.before : record.after;
     async function unconfirmed(status, diagnostic) {
       const progress = verificationProgress(record);
+      const recover = automatic && recoverOutstanding();
+      let rescheduled = false;
       if (progress && (automatic || initial)) {
         const attempts = progress.attempts + Number(automatic);
         const delay = verificationDelays[attempts] - (automatic ? verificationDelays[attempts - 1] : 0);
         record.verification = {
           ...record.verification, attempts,
-          nextAt: attempts < verificationDelays.length ? Date.now() + delay : null,
+          nextAt: attempts < verificationDelays.length ? Date.now() + delay :
+            recover ? Date.now() + backgroundVerificationDelay : null,
         };
+        rescheduled = true;
+      } else if (automatic && !progress) {
+        record.verification = { ...record.verification, attempts: verificationDelays.length,
+          nextAt: Date.now() + backgroundVerificationDelay };
+        rescheduled = true;
       }
       const changed = appendNote(record, status, diagnostic);
-      if (changed || progress) await persist();
-      const next = verificationProgress(record);
-      if (next) onVerificationDue?.(next.nextAt);
+      if (changed || rescheduled) await persist();
+      if (rescheduled && Number.isFinite(record.verification.nextAt)) onVerificationDue?.(record.verification.nextAt);
       return { status, errorCode: diagnostic.errorCode, diagnostic };
     }
     let live;
@@ -185,14 +205,13 @@ export function createApprovalService({ directory, managedUri, adapter, onVerifi
       const record = records.find(entry => entry.proposal.proposalId === id && entry.proposal.uri === managedUri);
       if (!record) return { status: 'missing' };
       if (!unfinished.has(record.status)) return publicRecord(record);
+      if (automatic && verificationDueAt(record, recoverOutstanding()) > Date.now()) return publicRecord(record);
       if (automatic && needsLegacyCreateVerification(record)) {
         // Persist enrollment before the first read so a restart can resume it.
         record.verification = { attempts: 0, nextAt: Date.now() };
         await persist();
         return reconcile(record, persist, { initial: true });
       }
-      const progress = verificationProgress(record);
-      if (automatic && (!progress || progress.nextAt > Date.now())) return publicRecord(record);
       return reconcile(record, persist, { automatic });
     });
   }
