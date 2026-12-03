@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { runInNewContext } from 'node:vm';
 import { mountEvolution } from '../src/evolution.js';
 
-async function mountReview(t, { existing = [], mode = 'shadow', resolveAgent, openvikingMemory } = {}) {
+async function mountReview(t, { existing = [], mode = 'approval', resolveAgent, openvikingMemory } = {}) {
   const directory = await mkdtemp(join(tmpdir(), 'skill-dashboard-test-'));
   t.after(() => rm(directory, { recursive: true, force: true }));
   const sessions = new Map(existing.map(id => [id, { session: { id } }]));

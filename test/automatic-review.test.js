@@ -40,6 +40,17 @@ test('reviewer output is strict and evidence must be committed', () => {
   assert.deepEqual(JSON.parse(JSON.stringify(buildEvidencePacket(secretState))), [{ seq: 2, type: 'tool/call', text: 'password: [redacted]', tool: 'fixture' }]);
 });
 
+test('fence compatibility still rejects narration, multiple values and invalid schemas', () => {
+  const verdict = { decision: 'no_change', reason: 'No change', evidence: [{ seq: 101, kind: 'user/message' }] };
+  const fenced = '```json\n' + JSON.stringify(verdict) + '\n```';
+  for (const value of [`Here is the verdict:\n${fenced}`, `${fenced}\n${fenced}`,
+    fenced.replace('\n```', ' {}\n```')]) {
+    assert.throws(() => parseReviewerOutput(value), /reviewer_output_not_json/);
+  }
+  assert.throws(() => parseReviewerOutput(fenced.replace('101', '-1')), /reviewer_evidence_invalid/);
+  assert.throws(() => parseReviewerOutput(fenced.replace('No change', 'x'.repeat(65_536))), /reviewer_output_too_large/);
+});
+
 test('DSH adapter uses zero-tool ctx.llm.stream contract', async () => {
   let request;
   const adapter = createDshReviewAdapter({

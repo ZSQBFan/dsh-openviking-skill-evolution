@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.3.1
+
+- Keep queued automatic reviews through cooldown and retry transient preparation or streaming failures with a bounded backoff.
+- Allow review to reuse evidence after a pre-write conflict. Post-write verification continues to check the existing write separately.
+- Accept reviewer JSON in a single Markdown code fence and instruct models to cite evidence from the current review packet.
+- Migrate the draft-only setting to approval mode and keep existing local drafts accessible.
+- Sort skill usage by load count and show readable archive and restore history.
+
 ## 0.3.0
 
 - Begin cross-task workflow evidence, semantic grouping, repeated-signal and write-before-create routing implementation.

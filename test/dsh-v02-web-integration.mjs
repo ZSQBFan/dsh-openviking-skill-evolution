@@ -230,9 +230,9 @@ test('isolated DSH Web v0.2 lifecycle, fixture inference, dashboard modes and re
       assert.equal((await action('approve', { id })).status, 'applied');
       assert.equal((await action('rollback', { id })).status, 'rolled_back');
     }
-    assert.equal((await action('settings', { revision: 0, mode: 'shadow' })).status, 'saved');
+    assert.equal((await action('settings', { revision: 0, mode: 'approval' })).status, 'saved');
     const ledger = JSON.parse(await readFile(join(root, 'governance.json'), 'utf8'));
-    assert.equal(ledger.settings.mode, 'shadow');
+    assert.equal(ledger.settings.mode, 'approval');
     if (!foreground) {
       assert.equal(ledger.runs.at(-1).provider, 'skill-fixture');
       assert.equal(ledger.runs.at(-1).model, 'skill-fixture');

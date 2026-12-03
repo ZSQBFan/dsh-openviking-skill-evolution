@@ -56,27 +56,25 @@ test('a conflicting creation and a failed snapshot are distinguishable', async t
   assert.equal(f.writes(), 0);
 });
 
-test('shadow makes no remote calls and auto applies only a current, managed proposal', async t => {
+test('confirmation stages a proposal without writing and auto applies only a current, managed proposal', async t => {
   const directory = await mkdtemp(join(tmpdir(), 'skill-governance-mode-'));
   t.after(() => rm(directory, { recursive: true }));
-  let reads = 0;
   let writes = 0;
   let live = null;
   const writer = { adapter: {
     mode: 'atomic-conditional',
-    read: async () => { reads++; return structuredClone(live); },
+    read: async () => structuredClone(live),
     create: async (_, next) => { live = next; writes++; },
     replace: async () => assert.fail('unexpected replacement'),
     remove: async () => { live = null; writes++; },
     verifyIndex: async () => true,
     verifyAbsent: async () => live === null,
   } };
-  const options = { directory, owner: 'fixture', targets: [uri], writer, settings: { mode: 'shadow' } };
+  const options = { directory, owner: 'fixture', targets: [uri], writer, settings: { mode: 'approval' } };
   const governor = await createGovernance(options);
   const draft = proposal();
-  assert.deepEqual(await governor.submit(draft, { revision: 0 }), { status: 'shadow', draftReason: 'draft_mode' });
-  assert.equal((await governor.proposals())[0].draftReason, 'draft_mode');
-  assert.equal(reads, 0);
+  assert.equal((await governor.submit(draft, { revision: 0 })).status, 'pending');
+  assert.deepEqual((await governor.proposals())[0].actions, ['preview', 'approve', 'reject']);
   assert.equal(writes, 0);
   assert.equal((await governor.update({ revision: 0, mode: 'auto' })).status, 'saved');
   assert.equal((await governor.submit(draft, { revision: 0 })).status, 'settings_changed');
@@ -120,8 +118,13 @@ test('legacy governance settings gain millisecond defaults and persist custom du
   await writeFile(path, JSON.stringify({ version: 1, owner: 'fixture', revision: 7, runs: [], shadows: [], settings: {
     mode: 'shadow', maxTurns: 12, maxToolCalls: 10, cooldownMs: 0, maxFailures: 3,
     correctionWords: ['correction'], provider: '', model: '',
-  } }));
+  }, cooldownDefaultMigrated: true }));
   const governor = await createGovernance(options);
+  assert.equal(governor.settings().mode, 'approval');
+  assert.deepEqual(governor.settings().modes, ['off', 'approval', 'auto']);
+  assert.equal(governor.settings().effectiveMode, 'shadow');
+  assert.equal(JSON.parse(await readFile(path, 'utf8')).settings.mode, 'approval');
+  assert.equal((await governor.update({ revision: 7, mode: 'shadow' })).status, 'invalid_settings');
   assert.equal(governor.settings().maxDurationMs, 1_800_000);
   assert.equal(governor.settings().reviewTimeoutMs, 300_000);
   for (const invalid of [{ maxDurationMs: 0 }, { reviewTimeoutMs: 0 }, { reviewTimeoutMs: '5000' }, { reviewTimeoutMs: 1.5 }]) {
@@ -209,7 +212,8 @@ test('mixed official and shadow proposals are listed newest first by persisted c
   const writer = { adapter: { mode: 'atomic-conditional', read: async () => null, verifyIndex: async () => true,
     create() { assert.fail('unexpected apply'); }, replace() { assert.fail('unexpected apply'); },
     remove() { assert.fail('unexpected rollback'); } } };
-  const options = { directory, owner: 'fixture', writer, settings: { mode: 'approval' } };
+  let active = { owner: 'fixture', writer, versions: directory };
+  const options = { directory, owner: 'fixture', resolveConnection: async () => active, settings: { mode: 'approval' } };
   const governor = await createGovernance(options);
   const { proposalId, ...original } = proposal();
   const makeProposal = reason => {
@@ -222,15 +226,16 @@ test('mixed official and shadow proposals are listed newest first by persisted c
   const dates = ['2026-11-20T12:00:00.000Z', '2026-11-21T12:00:00.000Z', '2026-11-22T12:00:00.000Z'];
   t.mock.timers.enable({ apis: ['Date'], now: new Date(dates[0]) });
   assert.equal((await governor.submit(first)).status, 'pending');
-  await governor.update({ revision: 0, mode: 'shadow' });
+  const writable = active;
+  active = undefined;
   t.mock.timers.setTime(Date.parse(dates[1]));
   assert.equal((await governor.submit(second)).status, 'shadow');
-  await governor.update({ revision: 1, mode: 'approval' });
+  active = writable;
   t.mock.timers.setTime(Date.parse(dates[2]));
   assert.equal((await governor.submit(third)).status, 'pending');
   assert.equal((await governor.vote('reject', first.proposalId)).status, 'rejected');
   const restarted = await createGovernance(options);
-  const list = await restarted.proposals();
+  const list = await restarted.proposals(active);
   assert.deepEqual(list.map(item => item.id), [third, second, first].map(item => item.proposalId));
   assert.deepEqual(list.map(item => item.createdAt), [...dates].reverse());
   assert.equal((await restarted.preview(second.proposalId)).diff, second.diff);
@@ -266,9 +271,12 @@ test('legacy draft gains an action after verification and keeps its original bas
   let governor = await createGovernance(options);
   assert.equal((await governor.submit(draft)).draftReason, 'draft_identity_unverified');
   const legacy = JSON.parse(await readFile(path, 'utf8'));
+  legacy.settings.mode = 'shadow';
   delete legacy.shadows[0].draftReason;
   await writeFile(path, JSON.stringify(legacy));
   governor = await createGovernance(options);
+  assert.equal(governor.settings().mode, 'approval');
+  assert.equal(writes, 0);
   const blockedCard = (await governor.proposals(active))[0];
   assert.equal(blockedCard.draftReason, 'draft_legacy');
   assert.equal(blockedCard.applyBlockedReason, 'draft_identity_unverified');

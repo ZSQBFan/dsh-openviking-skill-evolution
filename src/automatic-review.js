@@ -25,8 +25,7 @@ Allowed top-level keys: ${ENVELOPE_FIELDS.join(', ')}. decision is approve, reje
 Allowed patch keys: ${PROPOSAL_FIELDS.patch.join(', ')}. Copy uri and sha256 (as baseSha256) from a listed base. replacement keys: ${REPLACEMENT_FIELDS.join(', ')}. Both are line arrays. before must quote consecutive complete lines verbatim from bodyExcerpt and identify a unique occurrence. Only attachment-only patches omit replacement. If no exact base or supported change is available, choose no_change.
 Allowed create keys: ${PROPOSAL_FIELDS.create.join(', ')}. Use a canonical private URI in the supplied owner scope, baseSha256 null, a one-line description, and Markdown body without YAML frontmatter. Creating requires an owner.
 Optional operations describe observed text attachments. Allowed keys: ${ATTACHMENT_FIELDS.join(', ')}. action is write_file or remove_file. Only writes include content. New attachments use null baseSha256. Replacements and removals require an observed file hash.
-Patch example: {"decision":"approve","reason":"Verified procedure","evidence":[{"seq":2,"kind":"user/message"}],"proposal":{"action":"patch","uri":"viking://user/demo/skills/check/SKILL.md","baseSha256":"${'a'.repeat(64)}","reason":"Check the exit status","replacement":{"before":["Run the check."],"after":["Run the check and verify its exit status."]}}}
-No-change example: {"decision":"no_change","reason":"No reusable change supported","evidence":[{"seq":1,"kind":"user/message"}]}`;
+For every evidence item, copy a numeric seq and its matching type (as kind) from the same event in this request, including when the decision is no_change or reject. Check each pair against the supplied events before answering.`;
 
 const hash = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const isRecord = value => value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -173,7 +172,8 @@ export function parseReviewerOutput(value, { catalog = false } = {}) {
   const text = typeof value === 'string' ? value : JSON.stringify(value);
   if (typeof text === 'string' && Buffer.byteLength(text) > MAX_OUTPUT_BYTES) throw new Error('reviewer_output_too_large');
   let parsed;
-  try { parsed = JSON.parse(text); } catch { throw new Error('reviewer_output_not_json'); }
+  const fenced = text?.trim().match(/^```(?:json)?[ \t]*\r?\n([\s\S]*?)\r?\n```$/i);
+  try { parsed = JSON.parse(fenced ? fenced[1] : text); } catch { throw new Error('reviewer_output_not_json'); }
   if (!isRecord(parsed)) throw new Error('reviewer_output_not_object');
   if (hasExtraField(parsed, catalog ? [...ENVELOPE_FIELDS, 'coverage'] : ENVELOPE_FIELDS)) throw new Error('reviewer_output_extra_field');
   if (!['approve', 'reject', 'no_change'].includes(parsed.decision)) throw new Error('reviewer_decision_invalid');

@@ -1,4 +1,4 @@
-const NON_CONSUMING = new Set(['failed', 'timed_out', 'cancelled', 'settings_changed', 'disabled', 'review_model_unavailable', 'write_unconfirmed', 'index_unconfirmed', 'unresolved_write']);
+const NON_CONSUMING = new Set(['failed', 'timed_out', 'cancelled', 'settings_changed', 'disabled', 'review_model_unavailable', 'write_unconfirmed', 'index_unconfirmed', 'unresolved_write', 'conflict']);
 const FAILURE_OUTCOMES = new Set(['failed', 'timed_out', 'write_unconfirmed', 'index_unconfirmed', 'unresolved_write']);
 const TEMPORARY = new Set([
   'TimeoutError', 'RATE_LIMITED', 'STREAM_CLOSED', 'reviewer_stream_failed', 'ov_network_error',
@@ -12,6 +12,7 @@ const CONFIGURATION = new Set([
 const AMBIGUOUS_WRITE = new Set(['write_unconfirmed', 'index_unconfirmed', 'unresolved_write']);
 const RETRY_WINDOW_MS = 60 * 60_000;
 const MAX_MATCHING_FAILURES = 3;
+export const MAX_AUTOMATIC_RETRIES = MAX_MATCHING_FAILURES - 1;
 
 const finishedTime = row => Date.parse(row.finishedAt ?? row.at);
 const errorCode = row => row.errorCode ?? row.reason ?? row.status;
@@ -26,12 +27,15 @@ export function matchingFailureTimes(history, row, now) {
 
 export const consumesReviewEvidence = row => !NON_CONSUMING.has(row.status);
 export const isFailureOutcome = row => FAILURE_OUTCOMES.has(row.status);
+// Once submission starts, a failed review may have dispatched a write.
+export const canAutomaticallyRetry = row => ['prepare', 'stream'].includes(row.stage) &&
+  (row.status === 'timed_out' || (row.status === 'failed' && TEMPORARY.has(errorCode(row))));
 export const applicableAttempt = (row, revision) => row && (row.settingsRevision === undefined || row.settingsRevision === revision);
 
 export function retryReviewDecision({ row, history = [row], seq, source, config, now }) {
   if (!applicableAttempt(row, config.revision)) return null;
   const finished = finishedTime(row);
-  if (consumesReviewEvidence(row)) {
+  if (consumesReviewEvidence(row) || row.status === 'conflict') {
     if (source === 'automatic' && now - finished < config.cooldownMs) {
       return { status: 'cooldown', retryAt: new Date(finished + config.cooldownMs).toISOString() };
     }

@@ -4,7 +4,7 @@ import { automaticReviewProjection, buildEvidencePacket, createDshReviewAdapter,
 import { createCurator } from './curator.js';
 import { normalizeOvRequest, reviewStreamErrorCode } from './review-errors.js';
 import { createReviewStreamLog, createReviewStreamTrace } from './review-stream-log.js';
-import { applicableAttempt, consumesReviewEvidence, isFailureOutcome, matchingFailureTimes, retryReviewDecision } from './review-retry.js';
+import { applicableAttempt, canAutomaticallyRetry, consumesReviewEvidence, isFailureOutcome, matchingFailureTimes, MAX_AUTOMATIC_RETRIES, retryReviewDecision } from './review-retry.js';
 import { mountDashboard } from './dashboard.js';
 import { isSkillUri } from './evidence.js';
 import { createGovernance } from './governance.js';
@@ -163,12 +163,14 @@ export async function mountEvolution(ctx, options, evidence) {
   const timers = new Set();
   let selected;
   let running;
+  let queueTimer;
+  let draining = false;
   const seen = new Map();
   const queued = new Map();
   const attempts = new Map();
   const rememberRun = item => {
     if (consumesReviewEvidence(item)) seen.set(item.sessionId, item);
-    if (isFailureOutcome(item) || consumesReviewEvidence(item) || item.status === 'review_model_unavailable') attempts.set(item.sessionId, item);
+    if (isFailureOutcome(item) || consumesReviewEvidence(item) || item.status === 'review_model_unavailable' || item.status === 'conflict') attempts.set(item.sessionId, item);
   };
   for (const item of governance.durableHistory().reverse()) rememberRun(item);
 
@@ -280,7 +282,7 @@ export async function mountEvolution(ctx, options, evidence) {
         let reviewState = snapshot;
         const repeated = source === 'automatic' && workflow?.current.status === 'completed' && workflow.signal?.repeated === true;
         let catalog;
-        if (repeated && config.mode !== 'shadow' && config.workflow.writeRouting === 'auto') {
+        if (repeated && config.workflow.writeRouting === 'auto') {
           const reader = active?.writer && owner && (active.writer.adapter ?? createOpenVikingAdapter({
             ...active.writer, managedUri: `viking://user/${owner}/skills/workflow-index/SKILL.md`,
           }));
@@ -361,13 +363,36 @@ export async function mountEvolution(ctx, options, evidence) {
   }
 
   function drain() {
-    if (running || scope.signal.aborted || queued.size === 0) return;
-    const [id] = queued.keys();
-    queued.delete(id);
-    background(async () => {
-      try { await run(agentById.get(id), 'automatic'); }
-      finally { drain(); }
-    });
+    clearTimeout(queueTimer);
+    if (running || draining || scope.signal.aborted || queued.size === 0) return;
+    const [id, job] = [...queued].reduce((first, entry) => entry[1].at < first[1].at ? entry : first);
+    queueTimer = setTimeout(() => {
+      if (running || scope.signal.aborted) return;
+      queued.delete(id);
+      draining = true;
+      void runQueued(id, job).catch(error => ctx.logger?.warn('Skill evolution: %s', error.name)).finally(() => {
+        draining = false;
+        drain();
+      });
+    }, Math.max(0, job.at - Date.now()));
+    queueTimer.unref?.();
+  }
+
+  async function runQueued(id, job) {
+    const agent = agentById.get(id);
+    const result = await run(agent, 'automatic');
+    if (scope.signal.aborted || agentById.get(id) !== agent) return;
+    let decision = result;
+    let retries = job.retries;
+    if (canAutomaticallyRetry(result) && retries < MAX_AUTOMATIC_RETRIES) {
+      const row = attempts.get(id);
+      decision = retryReviewDecision({ row, history: governance.durableHistory(), seq: row?.seq,
+        source: 'automatic', config: governance.settings(), now: Date.parse(row?.finishedAt) });
+      retries++;
+    }
+    if (decision?.status === 'cooldown') {
+      queued.set(id, { at: Date.parse(decision.retryAt), retries });
+    }
   }
 
   ctx.on('agent/created', ({ agent }) => { track(agent); });
@@ -395,8 +420,8 @@ export async function mountEvolution(ctx, options, evidence) {
         const now = Date.now();
         const startedAt = state?.committedEvidence.find(event => Number.isSafeInteger(event.time) && event.time > 0)?.time ?? now;
         const schedule = projectReviewPolicy(state, settings, now, startedAt).schedule || workflow?.signal?.repeated === true;
-        if (schedule && (queued.has(id) || queued.size < 16)) {
-          queued.set(id, true);
+        if (schedule && !queued.has(id) && queued.size < 16) {
+          queued.set(id, { at: now, retries: 0 });
           drain();
         }
       });
@@ -416,7 +441,7 @@ export async function mountEvolution(ctx, options, evidence) {
         if (proposal.action === 'create') await (await getCurator(active)).adopt(proposal.uri, 'created_by_review');
       },
     });
-    return () => { scope.abort(); stopVerification(); clearInterval(interval); for (const timer of timers) clearTimeout(timer); };
+    return () => { scope.abort(); stopVerification(); clearInterval(interval); clearTimeout(queueTimer); for (const timer of timers) clearTimeout(timer); };
   }, 'skill-evolution-runtime');
 
   async function submitProposal(proposal, config, signal, source) {

@@ -110,7 +110,7 @@ export async function apply(ctx) {
           async session(label, body, replacement) {
             const id = `release-review-${label}`;
             const { agent } = await ctx.agents.create({ sessionId: id, meta: { cwd: process.cwd() } });
-            if (label === 'shadow') agent.model.select({ provider, model });
+            if (label === 'confirm') agent.model.select({ provider, model });
             seedReview((type, data, sourceEventSeqs) => agent.session.append(type, data,
               type === 'tool/call' ? undefined : { surfaceOp: 'append', sourceEventSeqs }), body, replacement);
             await ctx.sessions.flush(agent.session);
@@ -119,7 +119,7 @@ export async function apply(ctx) {
         });
         assert.deepEqual(writer.errors, []);
         assert.deepEqual(writer.writes, ['upload', 'replace', 'upload', 'replace']);
-        steps.push('public reviewer submission, approval and fixture readback');
+        steps.push('public reviewer submission, approval, archive, restore and fixture readback');
         report = { ok: true, steps, name, version, sha256, contentsSha256: installedHash, sessionId, proposalId, pid: process.pid,
           publicReview: { ...publicReview, writes: writer.writes } };
       } else {
