@@ -9,7 +9,7 @@ import { createOpenVikingAdapter } from './ov-adapter.js';
 import { normalizeOvRequest, reviewStreamErrorCode } from './review-errors.js';
 import { backfillReviewRuns, normalizeReviewRun } from './review-stream-log.js';
 
-const MODES = ['off', 'shadow', 'approval', 'auto'];
+const MODES = ['off', 'approval', 'auto'];
 const MAX_HISTORY = 200;
 const LEGACY_COOLDOWN_MS = 30 * 60_000;
 const HEX = /^[a-f0-9]{64}$/;
@@ -48,10 +48,10 @@ export async function createGovernance({ directory, owner, writer, resolveConnec
   const explicitConnection = writer ? { owner, writer, versions: join(directory, 'versions') } : undefined;
   const connection = async () => explicitConnection ?? await resolveConnection?.();
   const belongs = (uri, active) => belongsTo(uri, owner ?? active?.owner);
-  const modes = MODES;
   const path = join(directory, 'governance.json');
   const initialSettings = mergeSettings(settings);
-  if (!validSettings(initialSettings) || !modes.includes(initialSettings.mode)) throw Error('Invalid review settings or write mode');
+  if (initialSettings.mode === 'shadow') initialSettings.mode = 'approval';
+  if (!validSettings(initialSettings)) throw Error('Invalid review settings or write mode');
   let state;
   try { state = JSON.parse(await readFile(path, 'utf8')); }
   catch (error) {
@@ -64,6 +64,8 @@ export async function createGovernance({ directory, owner, writer, resolveConnec
     reviewTimeoutMs: initialSettings.reviewTimeoutMs,
     ...state.settings,
   });
+  let changed = state.settings.mode === 'shadow';
+  if (changed) state.settings.mode = 'approval';
   if (state.version !== 1 || state.owner !== owner || !validSettings(state.settings) || !Array.isArray(state.runs) ||
       (state.durableRuns !== undefined && !Array.isArray(state.durableRuns)) ||
       (state.hiddenProposalIds !== undefined && (!Array.isArray(state.hiddenProposalIds) ||
@@ -72,7 +74,6 @@ export async function createGovernance({ directory, owner, writer, resolveConnec
         state.workflowAttempts.some(item => !item || typeof item.attemptId !== 'string')))) {
     throw Error('Invalid persisted governance state');
   }
-  let changed = false;
   if (state.cooldownDefaultMigrated !== true) {
     if (state.settings.cooldownMs === LEGACY_COOLDOWN_MS && settings?.cooldownMs === undefined) {
       state.settings.cooldownMs = REVIEW_DEFAULTS.cooldownMs;
@@ -92,7 +93,7 @@ export async function createGovernance({ directory, owner, writer, resolveConnec
   const snapshotSettings = (active = explicitConnection) => {
     const mode = state.settings.mode;
     return { ...structuredClone(state.settings), revision: state.revision,
-      modes: active?.writer ? modes : modes.filter(item => item !== 'approval' || item === mode),
+      modes: [...MODES],
       effectiveMode: !active?.writer && ['auto', 'approval'].includes(mode) ? 'shadow' : mode,
       writeConnection: active?.writer?.mode ?? (active?.writer ? 'configured' : 'unavailable') };
   };
@@ -191,9 +192,9 @@ export async function createGovernance({ directory, owner, writer, resolveConnec
       const config = snapshotSettings();
       if (revision !== undefined && config.revision !== revision) return { status: 'settings_changed' };
       if (config.mode === 'off') return { status: 'disabled' };
-      const active = config.mode === 'shadow' && !isArchived ? undefined : await connection();
+      const active = await connection();
       if (await isArchived?.(proposal.uri, active)) return { status: 'archived' };
-      const draftReason = config.mode === 'shadow' ? 'draft_mode' : targetBlock(proposal.uri, active);
+      const draftReason = targetBlock(proposal.uri, active);
       if (draftReason) {
         if (!next.shadows.some(item => item.proposalId === proposal.proposalId))
           next.shadows = [...next.shadows, { ...proposal, createdAt: new Date().toISOString(), draftReason }].slice(-MAX_HISTORY);
@@ -219,7 +220,7 @@ export async function createGovernance({ directory, owner, writer, resolveConnec
           .map(key => [key, input[key]]));
         const candidate = mergeSettings({ ...next.settings, ...updates,
           ...(Object.hasOwn(input, 'workflow') && { workflow: { ...next.settings.workflow, ...input.workflow } }) });
-        if (!validSettings(candidate) || !modes.includes(candidate.mode)) return { status: 'invalid_settings' };
+        if (!validSettings(candidate)) return { status: 'invalid_settings' };
         next.settings = candidate;
         next.revision++;
         return { status: 'saved', revision: next.revision };

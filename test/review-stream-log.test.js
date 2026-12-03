@@ -19,7 +19,7 @@ async function fixture(t, chunks, { evidence = [], onRequest, settings = {}, eve
   const dispose = [];
   t.after(async () => {
     for (const fn of dispose) fn();
-    await rm(directory, { recursive: true, force: true });
+    await rm(directory, { recursive: true, force: true, maxRetries: 3 });
   });
   const events = eventFixture ?? [{ type: 'user/message', seq: 1, data: {} }, { type: 'turn/end', seq: 2, data: {} }];
   const agent = { session: { id: 'fixture' }, model: { current: () => sessionRoute } };
@@ -45,9 +45,9 @@ async function fixture(t, chunks, { evidence = [], onRequest, settings = {}, eve
     } },
   };
   const mount = () => mountEvolution(ctx, { directory, owner: 'fixture', writer, settings: {
-    mode: 'shadow', provider: 'fixture-provider', model: 'fixture-model', ...settings,
+    mode: 'approval', provider: 'fixture-provider', model: 'fixture-model', ...settings,
   } }, { stateOf: () => ({ evidence }) });
-  return { directory, logDirectory, agent, mount, hooks };
+  return { directory, logDirectory, agent, mount, hooks, events };
 }
 
 const verdict = JSON.stringify({ decision: 'no_change', reason: 'PRIVATE_ANSWER', evidence: [{ seq: 1, kind: 'user/message' }] });
@@ -131,6 +131,24 @@ test('automatic review logs mixed stream metadata and accepts the valid answer',
   assert.equal(ledger.traceId, trace.traceId);
   assert.equal(ledger.evidenceBytes, trace.evidenceBytes);
   assert((await readdir(f.logDirectory)).includes(`review-${ledger.traceId}.json`));
+});
+
+test('review prompt gives no copyable example of an out-of-packet event ID', async t => {
+  const seq = 101;
+  let request;
+  const events = [{ type: 'user/message', seq, data: {} }];
+  const f = await fixture(t, [{ type: 'text-delta', text: verdict.replace('"seq":1', `"seq":${seq}`) }], {
+    events, onRequest: (packet, { system }) => { request = { packet, system }; },
+  });
+  assert.deepEqual(await (await f.mount()).run(f.agent, 'automatic'), { status: 'no_change' });
+  assert.deepEqual(request.packet.events.map(event => event.seq), [seq]);
+  assert.doesNotMatch(request.system, /"seq"\s*:\s*\d+/);
+});
+
+test('a single JSON fence in the final text is accepted after reasoning deltas', async t => {
+  const f = await fixture(t, [mixed[0], { type: 'text-delta', text: '```json\r\n' }, mixed[1],
+    { type: 'text-delta', text: '\r\n```\n' }, mixed[2]]);
+  assert.deepEqual(await (await f.mount()).run(f.agent, 'automatic'), { status: 'no_change' });
 });
 
 test('invalid output logs a stable error code and bounds the event sample', async t => {
@@ -228,6 +246,24 @@ async function getShadow(f) {
   return JSON.parse(await readFile(join(f.directory, 'governance.json'), 'utf8')).shadows[0];
 }
 
+test('a pre-write conflict leaves the same evidence reviewable after remount', async t => {
+  const proposal = { action: 'create', uri, baseSha256: null, reason: 'Reusable result',
+    description: 'Demo', body: 'Verify the result.' };
+  let reviews = 0;
+  const writer = { adapter: {
+    mode: 'isolated-single-writer',
+    async read() { return { body: base, files: {}, metadata: { directories: [] } }; },
+    async replace() { assert.fail('unexpected replacement'); },
+    async create() { assert.fail('unexpected creation'); },
+    async remove() { assert.fail('unexpected removal'); },
+    async verifyIndex() { return true; },
+  } };
+  const f = await fixture(t, () => ++reviews === 1 ? answer(proposal) : mixed, { writer, settings: { mode: 'auto' } });
+  assert.equal((await (await f.mount()).run(f.agent, 'automatic')).status, 'conflict');
+  assert.deepEqual(await (await f.mount()).run(f.agent, 'manual'), { status: 'no_change' });
+  assert.equal(reviews, 2);
+});
+
 test('a rejected snapshot request records only its HTTP status and operation', async t => {
   const server = createServer((_req, res) => res.writeHead(400).end('PRIVATE_RESPONSE'));
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
@@ -316,6 +352,128 @@ test('failed validation throttles manual and automatic retries across restart wi
   const afterCooldown = await f.mount();
   assert.deepEqual(await afterCooldown.run(f.agent, 'manual'), { status: 'no_change' });
   assert.deepEqual(await afterCooldown.run(f.agent, 'manual'), { status: 'deduped' });
+});
+
+async function waitForReviewRows(t, f, count) {
+  const path = join(f.directory, 'governance.json');
+  const deadline = performance.now() + 1500;
+  do {
+    t.mock.timers.tick(0);
+    const { runs } = await readFile(path, 'utf8').then(JSON.parse, error => {
+      if (error.code === 'ENOENT') return {};
+      throw error;
+    });
+    if (runs?.length >= count) {
+      const ready = await Promise.all(runs.slice(0, count).map(row =>
+        readFile(join(f.logDirectory, `review-${row.traceId}.json`), 'utf8').then(() => true, error => {
+          if (error.code === 'ENOENT') return false;
+          throw error;
+        })));
+      if (ready.every(Boolean)) return runs;
+    }
+  } while (performance.now() < deadline);
+  assert.fail(`expected ${count} persisted review runs`);
+}
+
+const streamFailure = [{ type: 'finish', reason: { kind: 'error' } }];
+
+function triggerReview(f, seq = 2) {
+  f.hooks['agent/created']({ agent: f.agent });
+  f.hooks['session/event'](f.agent.session, { type: 'turn/end', seq, data: {} });
+}
+
+test('the automatic queue wakes after a transient stream failure without another turn', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'] });
+  let calls = 0;
+  const events = [{ type: 'user/message', seq: 1, text: 'Skill correction', data: {} }, { type: 'turn/end', seq: 2, data: {} }];
+  const f = await fixture(t, () => ++calls === 1 ? streamFailure : mixed, {
+    events, settings: { cooldownMs: 0, workflow: { enabled: false } },
+  });
+  await f.mount();
+  triggerReview(f);
+  assert.equal((await waitForReviewRows(t, f, 1))[0].errorCode, 'reviewer_stream_failed');
+  t.mock.timers.tick(29_999);
+  assert.equal(calls, 1);
+  t.mock.timers.tick(1);
+  const rows = await waitForReviewRows(t, f, 2);
+  assert.deepEqual(rows.map(row => [row.status, row.seq]), [['failed', 2], ['no_change', 2]]);
+});
+
+test('the automatic queue retains a fresh turn that arrives during cooldown', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'] });
+  const f = await fixture(t, mixed, { settings: { cooldownMs: 90_000, workflow: { enabled: false } },
+    events: [{ type: 'user/message', seq: 1, text: 'Skill correction' }, { type: 'turn/end', seq: 2 }] });
+  await f.mount();
+  triggerReview(f);
+  await waitForReviewRows(t, f, 1);
+  f.events.push({ type: 'user/message', seq: 3, text: 'Another correction' }, { type: 'turn/end', seq: 4 });
+  triggerReview(f, 4);
+  t.mock.timers.tick(89_999);
+  const rows = JSON.parse(await readFile(join(f.directory, 'governance.json'), 'utf8')).runs;
+  assert.equal(rows.length, 1);
+  t.mock.timers.tick(1);
+  assert.deepEqual((await waitForReviewRows(t, f, 2)).map(row => row.seq), [2, 4]);
+});
+
+test('a transient failure chain stops after two automatic retries even when error codes vary', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'] });
+  const codes = ['RATE_LIMITED', 'STREAM_CLOSED', undefined];
+  let calls = 0;
+  const f = await fixture(t, () => [{ type: 'finish', reason: { kind: 'error', failure: { code: codes[calls++] } } }], {
+    settings: { cooldownMs: 0, workflow: { enabled: false } },
+    events: [{ type: 'user/message', seq: 1, text: 'Skill correction' }, { type: 'turn/end', seq: 2 }],
+  });
+  await f.mount();
+  triggerReview(f);
+  await waitForReviewRows(t, f, 1);
+  for (const count of [2, 3]) {
+    t.mock.timers.tick(30_000);
+    await waitForReviewRows(t, f, count);
+  }
+  for (let i = 0; i < 3; i++) {
+    t.mock.timers.tick(60_000);
+    await new Promise(resolve => setImmediate(resolve));
+  }
+  assert.equal(calls, 3);
+});
+
+test('automatic review leaves an unconfirmed write to the verification worker', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'] });
+  let live = null;
+  let writes = 0;
+  let modelCalls = 0;
+  let blockReadback = true;
+  const writer = { adapter: {
+    mode: 'isolated-single-writer',
+    async read() {
+      if (live && blockReadback) throw Error('OpenViking request failed (409)');
+      return live;
+    },
+    async replace() { assert.fail('unexpected replacement'); },
+    async create(_uri, value) { writes++; live = value; },
+    async remove() { assert.fail('unexpected removal'); },
+    async verifyIndex() { return true; },
+  } };
+  const f = await fixture(t, answer({ action: 'create', uri, baseSha256: null, reason: 'Verified reuse',
+    description: 'Demo', body: 'Verify the result.' }), {
+    events: [{ type: 'user/message', seq: 1, text: 'Skill correction' }, { type: 'turn/end', seq: 2 }],
+    onRequest: () => { modelCalls++; }, writer, settings: { mode: 'auto', cooldownMs: 0, workflow: { enabled: false } },
+  });
+  await f.mount();
+  triggerReview(f);
+  assert.equal((await waitForReviewRows(t, f, 1))[0].status, 'write_unconfirmed');
+  blockReadback = false;
+  t.mock.timers.tick(60_000);
+  const path = join(f.directory, 'versions', 'approvals.json');
+  const deadline = performance.now() + 1500;
+  let status;
+  do {
+    t.mock.timers.tick(0);
+    ({ records: [{ status }] } = JSON.parse(await readFile(path, 'utf8')));
+  } while (status !== 'applied' && performance.now() < deadline);
+  assert.equal(status, 'applied');
+  assert.equal(modelCalls, 1);
+  assert.equal(writes, 1);
 });
 
 test('generic OpenViking failures share a retry budget across new evidence, clear and restart', async t => {

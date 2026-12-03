@@ -77,7 +77,7 @@ export async function apply(ctx) {
     await ctx.sessions.flush(agent.session);
   }
   const state = {
-    status: { state: 'idle', lastRun: ${JSON.stringify(fixtureTime)} }, settings: { mode: 'auto', modes: ['auto', 'shadow', 'off'], revision: 1, effectiveMode: 'shadow', writeConnection: 'unavailable', maxDurationMs: 1800000, reviewTimeoutMs: 300000, provider: '', model: '' },
+    status: { state: 'idle', lastRun: ${JSON.stringify(fixtureTime)} }, settings: { mode: 'auto', modes: ['off', 'approval', 'auto'], revision: 1, effectiveMode: 'shadow', writeConnection: 'unavailable', maxDurationMs: 1800000, reviewTimeoutMs: 300000, provider: '', model: '' },
     history: [], proposals: [{ id: 'fixture-proposal', uri, status: 'pending', summary: 'Tighten instructions', createdAt: ${JSON.stringify(fixtureTime)}, actions: ['preview', 'approve'] },
       { id: 'fixture-p2', status: 'shadow', draftReason: 'draft_mode', actions: ['preview', 'applyDraft'] },
       { id: 'fixture-p3', status: 'shadow', draftReason: 'draft_target_not_owned', applyBlockedReason: 'draft_reviews_disabled', actions: ['preview'] },
@@ -85,14 +85,22 @@ export async function apply(ctx) {
       { id: 'fixture-p5', status: 'shadow' },
       { id: 'fixture-old-write', status: 'applying', actions: ['preview', 'verifyWrite'], history: [{ status: 'write_unconfirmed' }] }],
     preservedVersions: [],
-    usage: { skills: [{ uri, loads: 2, lastUsed: Date.parse(${JSON.stringify(fixtureTime)}) }] },
-    curator: { skills: [], nextScan: Date.parse(${JSON.stringify(fixtureTime)}), audit: [{ at: Date.parse(${JSON.stringify(fixtureTime)}), status: 'ready' }] },
+    usage: { skills: [
+      { uri, loads: 2, lastUsed: Date.parse(${JSON.stringify(fixtureTime)}) },
+      { uri: uri.replace('/demo/', '/frequent/'), loads: 5, lastUsed: Date.parse(${JSON.stringify(fixtureTime)}) - 60000 },
+      { uri: uri.replace('/demo/', '/recent/'), loads: 2, lastUsed: Date.parse(${JSON.stringify(fixtureTime)}) + 60000 },
+      { uri: uri.replace('/demo/', '/rare/'), loads: 1, lastUsed: Date.parse(${JSON.stringify(fixtureTime)}) + 120000 },
+    ] },
+    curator: { skills: [], nextScan: Date.parse(${JSON.stringify(fixtureTime)}), audit: [
+      { uri: uri.replace('/demo/', '/created-in-session/'), status: 'active', source: 'created_by_foreground', at: Date.parse(${JSON.stringify(fixtureTime)}) },
+    ] },
     memory: { connection: 'observed', state: 'linked', dshSessionId: 'fixture-current', ovSessionId: 'fixture-ov-diagnostic',
       recall: { enabled: true, scope: 'actor', lastInjectedSeq: 7 },
       capture: { enabled: true, toolResultsEnabled: false, hasPendingWrites: false, remoteCommit: 'unverified' } },
   };
   const result = status => ({ status });
   let draftAttempts = 0;
+  const audit = (uri, status, source = 'operator') => state.curator.audit.push({ uri, status, source, at: Date.now() });
   const actions = {
     run: ({ sessionId }) => {
       if (sessionId === 'fixture-batch') {
@@ -173,20 +181,23 @@ export async function apply(ctx) {
       if (confirm !== true) throw Error('missing clear confirmation');
       return { status: 'history_cleared', count: state.history.splice(0).length };
     },
-    curator: () => { state.curator.status = 'ready'; return result('ready'); },
+    curator: () => { state.curator.status = 'ready'; return state.curator; },
     adopt: input => {
       state.curator.skills = [{ uri: input.uri, status: 'active', actions: ['archive'] },
         { uri: 'viking://user/fixture/skills/unavailable-skill/SKILL.md', status: 'active', actions: ['archive'] }];
+      audit(input.uri, 'active', 'observed_read');
       return 'active';
     },
     archive: input => {
       if (input.uri !== state.curator.skills[0].uri) return 'out_of_scope';
       Object.assign(state.curator.skills[0], { status: 'archived', actions: ['restore'] });
+      audit(input.uri, 'archived');
       return 'archived';
     },
     restore: input => {
       if (input.uri !== state.curator.skills[0].uri) return 'out_of_scope';
       Object.assign(state.curator.skills[0], { status: 'active', actions: ['archive'] });
+      audit(input.uri, 'active');
       return 'active';
     },
   };
@@ -342,7 +353,8 @@ try {
     throw error;
   }
   await text('技能治理');
-  await text('当前实际行为 · 只保存草稿');
+  await text('当前实际行为 · 暂存为本地草稿');
+  assert.deepEqual(await evaluate(`[...${panel}.querySelector('select').options].map(option => option.value)`), ['off', 'approval', 'auto']);
   await text('未完整设置复盘模型，当前使用来源会话的模型。');
   await cdp('Fetch.enable', { patterns: [{ urlPattern: origin + path + '*', requestStage: 'Request' }] });
   const [paused] = await Promise.all([nextEvent('Fetch.requestPaused'), inPanel('刷新')]);
@@ -373,7 +385,7 @@ try {
   assert.match(await evaluate(`${processed}.querySelector('summary').innerText`), /待核验 \(1\)/);
   assert.equal(await evaluate(`${processed}.open`), false);
   assert.equal(await evaluate(`${proposalRow('fixture-old-write')}.getClientRects().length`), 0);
-  assert.match(await evaluate(`${proposalRow('fixture-p2')}.innerText`), /当前模式设为只保存草稿/);
+  assert.match(await evaluate(`${proposalRow('fixture-p2')}.innerText`), /由旧版的只保存草稿模式生成/);
   const blockedDraft = await evaluate(`${proposalRow('fixture-p3')}.innerText`);
   assert.match(blockedDraft, /目标技能不属于当前 OpenViking 账号/);
   assert.match(blockedDraft, /复盘已关闭/);
@@ -478,7 +490,7 @@ try {
   await evaluate(`${processed}.querySelector('summary').click()`);
   assert.equal(await evaluate(`${panel}.querySelector('.ove-advanced').open`), false);
   assert.equal(await evaluate(`${panel}.querySelector('.ove-advanced input').getClientRects().length`), 0);
-  await fill('复盘模式', 'shadow');
+  await fill('复盘模式', 'approval');
   await evaluate(`${panel}.querySelector('select').focus()`);
   await keyPress('Tab', 'Tab', 9);
   assert.equal(await evaluate(`document.activeElement.matches('.ove-advanced summary')`), true);
@@ -504,6 +516,7 @@ try {
   await fill('纠正短语（每行一个）', 'before\nafter');
   await inPanel('保存设置');
   await inPanel('运行治理');
+  await text('技能检查已完成。');
   await fill('私有技能 URI', uri);
   await inPanel('纳管');
   const managed = `${panel}.querySelector('details[data-ove-managed-skills]')`;
@@ -516,13 +529,14 @@ try {
     await enter();
   }
   const curatorCard = `([...${panel}.querySelectorAll('h2')].find(heading => heading.textContent === '技能治理').closest('section'))`;
+  const curatorHistory = `${curatorCard}.querySelector('[data-ove-curator-history]')`;
   const managedRow = name => `([...${curatorCard}.querySelectorAll('li')].find(row => row.querySelector('strong')?.textContent === ${JSON.stringify(name)}))`;
   const currentSkill = managedRow(uri);
   const focusSkillButton = label => evaluate(`([...${currentSkill}.querySelectorAll('button')].find(button => button.textContent === ${JSON.stringify(label)})).focus()`);
   const activeLabel = () => evaluate('document.activeElement.textContent');
   await focusSkillButton('归档');
   await enter();
-  await retry(() => evaluate(`${currentSkill}?.innerText.includes('归档这项技能？')`), 'archive confirmation beside the skill');
+  await retry(() => evaluate(`${currentSkill}?.innerText.includes('在当前 DSH 配置中归档这项技能？')`), 'archive confirmation beside the skill');
   assert(initiallyCollapsed, 'managed skills default to collapsed');
   assert.equal(await activeLabel(), '取消');
   await enter();
@@ -562,13 +576,21 @@ try {
   await press('确认', unavailableSkill);
   await retry(() => evaluate(`${unavailableSkill}?.querySelector('[role="alert"]')?.innerText.includes('此技能已不在当前纳管范围内')`), 'archive failure beside the skill');
   assert.equal(await evaluate(`${unavailableSkill}.querySelector('.ove-status').textContent`), '活跃');
+  await evaluate(`${curatorHistory}.querySelector('summary').click()`);
+  assert.deepEqual(await evaluate(`[...${curatorHistory}.querySelectorAll('li .ove-status')].map(item => item.textContent)`), ['活跃', '已归档', '活跃', '活跃']);
+  assert(await evaluate(`${curatorHistory}.innerText.includes('手动操作') && ${curatorHistory}.innerText.includes('加载后自动纳管')`));
+  await evaluate(`${curatorHistory}.querySelector('[data-ove-list="curator-history"] summary').click()`);
+  assert(await evaluate(`${curatorHistory}.innerText.includes('会话中创建后纳管')`));
+  assert.equal(await evaluate(`${curatorHistory}.querySelector('pre')`), null);
+  assert.deepEqual(await evaluate(`[...${panel}.querySelectorAll('[data-ove-list="usage"] li strong')].map(item => item.textContent)`), ['frequent', 'recent', 'demo', 'rare']);
+  assert(await evaluate(`${panel}.querySelector('[data-ove-list="usage"] summary').textContent.includes('其余技能')`));
   assert.equal(await evaluate(`${managed}.open`), true);
   await evaluate(`${managed}.querySelector('summary').click()`);
   assert.equal(await evaluate(`${managed}.open`), false);
-  assert.equal(await evaluate(`${panel}.querySelector('select').value`), 'shadow');
+  assert.equal(await evaluate(`${panel}.querySelector('select').value`), 'approval');
   const persisted = await (await fetch(origin + path, { headers: { Cookie: cookie } })).json();
   assert.deepEqual(persisted.data.settings, {
-    mode: 'shadow', modes: ['auto', 'shadow', 'off'], revision: 2, effectiveMode: 'shadow', writeConnection: 'unavailable',
+    mode: 'approval', modes: ['off', 'approval', 'auto'], revision: 2, effectiveMode: 'shadow', writeConnection: 'unavailable',
     maxTurns: 12, maxToolCalls: 15, maxFailures: 4, cooldownMs: 150000, maxDurationMs: 90_000, reviewTimeoutMs: 45_500,
     provider: 'fixture-provider', model: 'fixture-model', correctionWords: ['before', 'after'],
   });

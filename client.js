@@ -41,7 +41,7 @@ window.__ModuleLoader__.load({
     const settingsLabels = { provider: 'reviewProvider', model: 'reviewModel' };
     const textFields = ['provider', 'model', 'correctionWords'];
     const dateFields = new Set(['at', 'createdAt', 'finishedAt', 'startedAt', 'updatedAt', 'lastRun', 'nextRun', 'nextScan', 'lastUsed', 'retryAt']);
-    const modeHelp = { auto: 'autoHelp', approval: 'approvalHelp', shadow: 'shadowHelp', off: 'offHelp' };
+    const modeHelp = { auto: 'autoHelp', approval: 'approvalHelp', off: 'offHelp' };
     const dictionaries = {
       en: {
         durationMinutes: 'Review trigger duration (minutes)', reviewTimeoutSeconds: 'Model review timeout (seconds)',
@@ -60,7 +60,7 @@ window.__ModuleLoader__.load({
         proposals: 'Proposals', curatorTitle: 'Curator', settingsTitle: 'Settings', usage: 'Usage', memory: 'Memory',
         noHistory: 'No review runs yet.', noProposals: 'No proposals yet.', noSkills: 'No managed skills yet.',
         empty: 'No data reported.', status: 'Status', mode: 'Review mode', lastRun: 'Last run', nextRun: 'Next run',
-        idle: 'Idle', running: 'Running', disabled: 'Disabled', off: 'Off', manual: 'Manual', shadow: 'Keep drafts only',
+        idle: 'Idle', running: 'Running', disabled: 'Disabled', off: 'Off', manual: 'Manual', shadow: 'Keep drafts locally',
         propose: 'Propose', approval: 'Ask before updating', auto: 'Update automatically (recommended)', pending: 'Pending',
         ready: 'Ready', applied: 'Applied', rolled_back: 'Rolled back', rejected: 'Rejected', archived: 'Archived', restored: 'Restored',
         indexUnconfirmed: 'Skill version verified. Search indexing is still unconfirmed.',
@@ -73,12 +73,16 @@ window.__ModuleLoader__.load({
         busy: 'A review is already running. Try again after it finishes.', settings: 'Save settings', preview: 'Preview',
         approve: 'Approve', reject: 'Reject', rollback: 'Rollback', curator: 'Run curator',
         adopt: 'Adopt', archive: 'Archive', restore: 'Restore', uri: 'Private skill URI', managedSkills: 'Managed skills',
+        curatorHistory: 'Skill status history', noCuratorHistory: 'No skill status changes yet.', curatorScanComplete: 'Skill check complete.',
+        curatorOperator: 'Manual action', curatorObservedRead: 'Added after a skill load', curatorCreatedByReview: 'Added after creation by review',
+        curatorCreatedByForeground: 'Added after creation in a session',
+        curatorLoad: 'Loaded again', curatorScan: 'Inactivity check', otherSkills: 'Other skills',
         skillArchiving: 'Archiving…', skillRestoring: 'Restoring…', skillArchived: 'Skill archived.', skillRestored: 'Skill restored.',
         skillOutOfScope: 'This skill is no longer managed by the current profile.',
         confirm: 'Confirm', cancel: 'Cancel', close: 'Close',
         confirmApprove: 'Apply this proposal to the skill?', confirmVerifyWrite: 'Verify the result of the previous write?', confirmReject: 'Reject this proposal?',
         confirmRollback: 'Restore the version saved before this proposal was applied?',
-        confirmArchive: 'Archive this skill?', confirmRestore: 'Restore this skill?',
+        confirmArchive: 'Archive this skill in this DSH profile?', confirmRestore: 'Restore this skill?',
         actionComplete: 'Operation completed.', operationFailed: 'The host could not complete this operation.',
         unavailable: 'The dashboard is unavailable on this host.', forbidden: 'This operation is unavailable.',
         badRequest: 'The host rejected the request.', mediaType: 'The host rejected the request format.',
@@ -109,7 +113,7 @@ window.__ModuleLoader__.load({
         proposal_cleared: 'This proposal was cleared.',
         localDraft: 'Local draft', applyDraft: 'Approve and apply', draftReason: 'Why this is a draft',
         draftReasonStillBlocked: 'Why this is still a draft', applyBlockedReason: 'Why it is blocked now',
-        draft_mode: 'The review mode is set to keep drafts only.',
+        draft_mode: 'Saved under the previous draft-only mode.',
         draft_connection_unavailable: 'A writable OpenViking connection is unavailable.',
         draft_identity_unverified: 'The OpenViking account could not be verified.',
         draft_target_not_owned: 'The target skill does not belong to the current OpenViking account.',
@@ -125,8 +129,8 @@ window.__ModuleLoader__.load({
         preservedVersions: 'Saved versions and recovery', no_change: 'No changes needed',
         correctionWords: 'Correction phrases (one per line)', curatorScope: 'Lifecycle actions apply to private skills managed by this plugin.',
         metric: 'Metric', value: 'Value', advanced: 'Advanced settings', nextScan: 'Next check', connection: 'OpenViking connection', reuse: 'Uses the user identity verified by OpenViking for the current connection.', configuredWriter: 'Uses the configured OpenViking connection.', localDrafts: 'Drafts stay on this device. Connect OpenViking Memory to apply updates.', modelSelection: 'To override the source session’s model, enter both IDs from DSH’s model settings.', modeHelp: 'Choose what happens when DSH learns an improvement to a skill.', cooldownMinutes: 'Minimum time between reviews (minutes)',
-         effectiveMode: 'Current behavior', autoHelp: 'Apply improvements to your private skills automatically.',
-         approvalHelp: 'Show each improvement for your approval before updating.', shadowHelp: 'Keep suggestions on this device for you to inspect.', offHelp: 'Pause skill reviews and learning.',
+         effectiveMode: 'Current behavior', localDraftBehavior: 'Save as a local draft', autoHelp: 'Apply improvements to your private skills automatically.',
+         approvalHelp: 'Review suggestions and choose which ones to apply.', offHelp: 'Pause skill reviews and learning.',
       },
       zh: {
         durationMinutes: '复盘触发时长（分钟）', reviewTimeoutSeconds: '模型复盘超时（秒）',
@@ -158,11 +162,15 @@ window.__ModuleLoader__.load({
         busy: '已有复盘正在运行，请在完成后重试。', settings: '保存设置', preview: '预览',
         approve: '批准', reject: '驳回', rollback: '回滚', curator: '运行治理',
         adopt: '纳管', archive: '归档', restore: '恢复', uri: '私有技能 URI', managedSkills: '已纳管技能',
+        curatorHistory: '技能状态变更记录', noCuratorHistory: '暂无技能状态变更。', curatorScanComplete: '技能检查已完成。',
+        curatorOperator: '手动操作', curatorObservedRead: '加载后自动纳管', curatorCreatedByReview: '复盘创建后纳管',
+        curatorCreatedByForeground: '会话中创建后纳管',
+        curatorLoad: '再次加载', curatorScan: '闲置检查', otherSkills: '其余技能',
         skillArchiving: '正在归档…', skillRestoring: '正在恢复…', skillArchived: '技能已归档。', skillRestored: '技能已恢复。',
         skillOutOfScope: '此技能已不在当前纳管范围内。',
         confirm: '确认', cancel: '取消', close: '关闭',
         confirmApprove: '将此提案应用到技能？', confirmVerifyWrite: '核验上一次写入的结果？', confirmReject: '驳回这项提案？',
-        confirmRollback: '恢复此提案应用前保存的版本？', confirmArchive: '归档这项技能？', confirmRestore: '恢复这项技能？',
+        confirmRollback: '恢复此提案应用前保存的版本？', confirmArchive: '在当前 DSH 配置中归档这项技能？', confirmRestore: '恢复这项技能？',
         actionComplete: '操作已完成。', operationFailed: '主机未完成此操作。',
         unavailable: '当前主机未提供仪表板。', forbidden: '当前操作不可用。',
         badRequest: '主机未接受此请求。', mediaType: '主机未接受此请求格式。',
@@ -193,7 +201,7 @@ window.__ModuleLoader__.load({
         proposal_cleared: '此提案已清空。',
         localDraft: '本地草稿', applyDraft: '批准并应用', draftReason: '保存为草稿的原因',
         draftReasonStillBlocked: '仍保留为草稿的原因', applyBlockedReason: '当前应用受限的原因',
-        draft_mode: '当前模式设为只保存草稿。',
+        draft_mode: '由旧版的只保存草稿模式生成。',
         draft_connection_unavailable: '当前没有可写入的 OpenViking 连接。',
         draft_identity_unverified: '当前 OpenViking 账号尚未核验。',
         draft_target_not_owned: '目标技能不属于当前 OpenViking 账号。',
@@ -209,8 +217,8 @@ window.__ModuleLoader__.load({
         preservedVersions: '已保存版本与恢复', no_change: '无需修改',
         correctionWords: '纠正短语（每行一个）', curatorScope: '生命周期操作仅适用于此插件纳管的私有技能。',
         metric: '指标', value: '数值', advanced: '高级设置', nextScan: '下次检查', connection: 'OpenViking 连接', reuse: '使用当前连接经 OpenViking 核验的用户身份。', configuredWriter: '使用已配置的 OpenViking 连接。', localDrafts: '改进会保存在本机。连接 OpenViking 记忆插件后，可将改进写回技能库。', modelSelection: '如需指定复盘模型，请填写 DSH 模型设置中的提供商 ID 和模型 ID。任一项留空时，复盘沿用来源会话的模型。', modeHelp: '选择 DSH 学到值得保留的经验后，如何更新技能。', cooldownMinutes: '自动复盘最短间隔（分钟）',
-         effectiveMode: '当前实际行为', autoHelp: '符合条件的改进会自动写入你的私有技能，并保留可恢复的版本。',
-         approvalHelp: '先向你展示改进，确认后才更新技能。', shadowHelp: '把改进保存在本机，供你查看。', offHelp: '暂停技能复盘和学习。',
+         effectiveMode: '当前实际行为', localDraftBehavior: '暂存为本地草稿', autoHelp: '符合条件的改进会自动写入你的私有技能，并保留可恢复的版本。',
+         approvalHelp: '先查看提案，再选择要应用的改进。', offHelp: '暂停技能复盘和学习。',
       },
     };
     const known = (t, key) => Object.hasOwn(dictionaries.en, key) ? t(key) : key;
@@ -268,7 +276,7 @@ window.__ModuleLoader__.load({
       const older = items.slice(3);
       return h('div', { 'data-ove-list': kind }, list(items.slice(0, 3)),
         older.length > 0 && h('details', { className: 'ove-more' },
-          h('summary', { onKeyDown: activateOnEnter }, `${t('older')} (${older.length})`), list(older)));
+          h('summary', { onKeyDown: activateOnEnter }, `${t(kind === 'usage' ? 'otherSkills' : 'older')} (${older.length})`), list(older)));
     }
 
     function Value({ value, t }) {
@@ -292,15 +300,40 @@ window.__ModuleLoader__.load({
       return uri.split('/').filter(Boolean).at(-2) ?? uri;
     }
 
+    function timeValue(value) {
+      return (typeof value === 'number' ? value : Date.parse(value)) || 0;
+    }
+
     function Usage({ data, t }) {
       const skills = rows(data?.skills).filter(item => typeof item?.uri === 'string')
-        .sort((a, b) => (Date.parse(b.lastUsed) || Number(b.lastUsed) || 0) - (Date.parse(a.lastUsed) || Number(a.lastUsed) || 0));
+        .sort((a, b) => (b.loads ?? 0) - (a.loads ?? 0) || timeValue(b.lastUsed) - timeValue(a.lastUsed) || a.uri.localeCompare(b.uri));
       return skills.length ? h(LatestList, { kind: 'usage', items: skills, t, renderItem: item =>
         h('li', { key: item.uri, className: 'ove-row' },
           h('div', null, h('strong', { title: item.uri }, shortSkillName(item.uri)),
             item.lastUsed != null && h('p', { className: 'ove-muted' }, `${t('lastUsed')} · ${localDate(item.lastUsed)}`)),
           h('span', null, `${t('skillLoads')} · ${(item.loads ?? 0).toLocaleString()}`)),
       }) : h('p', { className: 'ove-muted' }, t('noSkillUsage'));
+    }
+
+    const curatorSources = new Map([
+      ['operator', 'curatorOperator'], ['observed_read', 'curatorObservedRead'],
+      ['created_by_review', 'curatorCreatedByReview'], ['created_by_foreground', 'curatorCreatedByForeground'],
+      ['load', 'curatorLoad'], ['scheduled_scan', 'curatorScan'],
+    ]);
+
+    function CuratorHistory({ audit, t }) {
+      const changes = rows(audit).filter(item => typeof item?.uri === 'string').reverse();
+      return h('details', { className: 'ove-more', 'data-ove-curator-history': '' },
+        h('summary', { onKeyDown: activateOnEnter }, `${t('curatorHistory')} (${changes.length})`),
+        changes.length ? h(LatestList, { kind: 'curator-history', items: changes, t, renderItem: (item, i) => {
+          const source = curatorSources.get(item.source);
+          const timestamp = localDate(item.at);
+          return h('li', { key: `${item.uri}:${item.at}:${i}`, className: 'ove-row' },
+            h('div', null, h('strong', { title: item.uri }, shortSkillName(item.uri)),
+              ' ', h('span', { className: 'ove-status' }, h(Value, { value: item.status, t })),
+              source && h('p', { className: 'ove-muted' }, t(source))),
+            timestamp && h('span', { className: 'ove-muted' }, timestamp));
+        } }) : h('p', { className: 'ove-muted' }, t('noCuratorHistory')));
     }
 
     const memoryStates = {
@@ -780,7 +813,9 @@ window.__ModuleLoader__.load({
             ? h(React.Fragment, null, ` · ${known(t, notice.result.status)}`,
               Object.keys(notice.result).some(key => key !== 'status') &&
                 h(Facts, { data: Object.fromEntries(Object.entries(notice.result).filter(([key]) => key !== 'status')), t }))
-            : notice.action === 'applyDraft'
+            : notice.action === 'curator'
+               ? ` · ${t('curatorScanComplete')}`
+               : notice.action === 'applyDraft'
               ? ` · ${t(draftApplyNotices.get(notice.result?.status) ?? 'draftApplyUnavailable')}`
               : notice.result === null ? ` · ${t('actionComplete')}` : h(Value, { value: notice.result, t })),
         data && h(React.Fragment, null,
@@ -788,7 +823,7 @@ window.__ModuleLoader__.load({
             settings.writeConnection && h('p', null, h('strong', null, t('connection')), ' · ',
               t(settings.writeConnection === 'unavailable' ? 'localDrafts' : settings.writeConnection === 'native-verified-readback' ? 'reuse' : 'configuredWriter')),
             settings.effectiveMode && settings.effectiveMode !== settings.mode && h('p', { className: 'ove-muted' },
-              t('effectiveMode'), ' · ', known(t, settings.effectiveMode)),
+              t('effectiveMode'), ' · ', settings.effectiveMode === 'shadow' ? t('localDraftBehavior') : known(t, settings.effectiveMode)),
             h('p', { className: 'ove-muted' }, t(modeHelp[mode] ?? 'modeHelp')),
             h('form', { className: 'ove-settings', onSubmit: saveSettings },
             modes.length > 0 && h('label', null, t('mode'), h('select', {
@@ -855,7 +890,7 @@ window.__ModuleLoader__.load({
             }, h('label', null, t('uri'), ' ', h('input', { value: uri, onChange: event => setUri(event.target.value), disabled: !!busy })),
             h(Button, { type: 'submit', disabled: !!busy || !uri.trim() }, t('adopt')))),
             curator.nextScan != null && h('p', { className: 'ove-muted' }, `${t('nextScan')} · ${localDate(curator.nextScan)}`),
-            rows(curator.audit).length > 0 && h('details', null, h('summary', null, t('history')), h(Value, { value: curator.audit, t })),
+            h(CuratorHistory, { audit: curator.audit, t }),
             notice?.uri && !skillRows.some(item => item.uri === notice.uri) && lifecycleFeedback(),
             skillRows.length ? h('details', { ref: managedSkills, className: 'ove-more', 'data-ove-managed-skills': '' },
               h('summary', { onKeyDown: activateOnEnter }, `${t('managedSkills')} (${skillRows.length})`),

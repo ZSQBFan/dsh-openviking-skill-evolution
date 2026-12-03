@@ -74,8 +74,7 @@ export async function verifyPublicReview({ request, session, liveBody, observed,
     const card = proposals.find(item => item.id === result.proposalId);
     assert.equal(card?.status, status);
     assert.equal(card.sessionId, sessionId);
-    assert.deepEqual(card.actions, status === 'shadow' ? ['preview', 'applyDraft'] : ['preview', 'approve', 'reject']);
-    if (status === 'shadow') assert.equal(card.draftReason, 'draft_mode');
+    assert.deepEqual(card.actions, ['preview', 'approve', 'reject']);
     const row = history.find(item => item.proposalId === result.proposalId);
     assert.equal(row?.status, status);
     assert.equal(row.source, 'manual');
@@ -114,21 +113,20 @@ export async function verifyPublicReview({ request, session, liveBody, observed,
   }
   assert.equal((await request()).proposals.find(item => item.id === approved)?.status, 'applied');
 
-  await settings('shadow', start.settings.revision + 1, { provider: '', model: '' });
-  const shadow = await run('shadow', 'shadow', reviewed, archivedLine);
-  assert.equal(await liveBody(), reviewed, 'shadow proposal must not write');
+  await settings('approval', start.settings.revision + 1, { provider: '', model: '' });
+  const confirmed = await run('confirm', 'pending', reviewed, archivedLine);
+  assert.equal(await liveBody(), reviewed, 'unconfirmed proposal must not write');
 
   await settings('approval', start.settings.revision + 2);
   const pending = await run('pending', 'pending', reviewed, 'Run smoke and check exit status before signing off.');
   assert.equal(await liveBody(), reviewed, 'second pending proposal must not write');
   assert.equal(observed.length, 3, 'all three proposals must use reviewer approval');
-  assert.equal(new Set([approved, shadow, pending]).size, 3);
-  assert.equal((await request('applyDraft', { id: shadow })).status, 'applied');
+  assert.equal(new Set([approved, confirmed, pending]).size, 3);
+  assert.equal((await request('approve', { id: confirmed })).status, 'applied');
   assert.equal(await liveBody(), finalBody);
-  assert.equal((await request('applyDraft', { id: shadow })).status, 'missing');
   const { proposals } = await request();
   assert.deepEqual(new Map(proposals.map(({ id, status }) => [id, status])), new Map([
-    [approved, 'applied'], [shadow, 'applied'], [pending, 'pending'],
+    [approved, 'applied'], [confirmed, 'applied'], [pending, 'pending'],
   ]));
   assert.deepEqual(await request('clearHistory', { confirm: false }), { status: 'invalid_confirm', count: 0 });
   const historySize = (await request()).history.length;
@@ -143,7 +141,21 @@ export async function verifyPublicReview({ request, session, liveBody, observed,
   assert(afterProposals.preservedVersions.some(item => item.id === approved && item.actions.includes('rollback')));
   assert.equal((await request('approve', { id: pending })).status, 'proposal_cleared');
   assert.equal(await liveBody(), finalBody, 'clearing does not alter the applied skill');
-  return { path: dashboardPath, proposals: { applied: approved, shadow, pending }, approvals: observed,
+  assert.equal((await request()).capabilities.archive, true);
+  assert.equal(await request('adopt', { uri }), 'active');
+  assert.equal(await request('archive', { uri }), 'archived');
+  const archived = (await request()).curator;
+  assert.deepEqual(archived.skills.find(item => item.uri === uri)?.actions, ['restore']);
+  assert.equal(archived.skills.find(item => item.uri === uri)?.status, 'archived');
+  assert.deepEqual(archived.audit.at(-1), { uri, status: 'archived', source: 'operator', at: archived.audit.at(-1)?.at });
+  assert(Number.isFinite(archived.audit.at(-1).at));
+  assert.equal(await liveBody(), finalBody, 'local archive leaves the remote skill intact');
+  assert.equal(await request('restore', { uri }), 'active');
+  const restored = (await request()).curator;
+  assert.deepEqual(restored.skills.find(item => item.uri === uri)?.actions, ['archive']);
+  assert.equal(restored.audit.at(-1)?.status, 'active');
+  assert.equal(restored.audit.at(-1)?.uri, uri);
+  return { path: dashboardPath, lifecycle: ['archived', 'active'], proposals: { applied: approved, confirmed, pending }, approvals: observed,
     bodySha256: { initial: sha256(baseline), final: sha256(finalBody) }, cleared: { history: historySize, proposals: proposals.length } };
 }
 
@@ -200,7 +212,7 @@ export async function verifyPackedReview(packageDir, name, version) {
           events.push(event);
           return event;
         }, input, replacement);
-        const sessionRoute = label === 'shadow' ? { provider, model } : { provider: 'unused-session-provider', model: 'unused-session-model' };
+        const sessionRoute = label === 'confirm' ? { provider, model } : { provider: 'unused-session-provider', model: 'unused-session-model' };
         agents.set(id, { session: { id, events }, model: { current: () => sessionRoute } });
         return id;
       },
