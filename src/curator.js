@@ -87,7 +87,7 @@ export async function createCurator({ directory, owner, now = Date.now }) {
         for (const [uri, entry] of Object.entries(next.skills)) {
           if (entry.status === 'archived') continue;
           const elapsed = current - Math.max(entry.baseline, next.usage[uri]?.lastUsed ?? 0);
-          const status = elapsed >= 90 * DAY ? 'archived' : elapsed >= 30 * DAY ? 'stale' : 'active';
+          const status = elapsed >= 30 * DAY ? 'archived' : elapsed >= 15 * DAY ? 'stale' : 'active';
           if (status !== entry.status) transition(next, uri, status, 'scheduled_scan');
         }
         return { changed: true };

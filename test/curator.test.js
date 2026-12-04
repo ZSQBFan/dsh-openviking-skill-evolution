@@ -20,9 +20,13 @@ test('curator archives only adopted private skills, survives restart and restore
   await curator.loaded({ uri: first, sessionId: 's1', seq: 4, at: now });
   await curator.loaded({ uri: first, sessionId: 's1', seq: 4, at: now });
   await curator.loaded({ uri: shared, sessionId: 's1', seq: 5, at: now });
-  now += 30 * day;
+  now += 15 * day - 1;
+  assert.equal((await curator.scan({ manual: true })).skills[0].status, 'active');
+  now += 1;
   assert.equal((await curator.scan({ manual: true })).skills[0].status, 'stale');
-  now += 60 * day;
+  now += 15 * day - 1;
+  assert.equal((await curator.scan({ manual: true })).skills[0].status, 'stale');
+  now += 1;
   assert.equal((await curator.scan({ manual: true })).skills[0].status, 'archived');
   curator = await setup();
   assert.equal(curator.snapshot().usage.skills.find(s => s.uri === first).loads, 1);

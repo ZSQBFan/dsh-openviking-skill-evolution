@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Mark managed private skills as stale after 15 days without use and automatically archive them after 30 days, down from 30 and 90 days respectively.
+
 ## 0.3.2
 
 - Record review checkpoints, stream summaries and precise validation diagnostics, including missing proposal fields and replacement match counts. Retain logs for seven days, with limits of 256 files and 16 MiB per profile.
