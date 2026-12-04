@@ -22,7 +22,9 @@ export async function apply(ctx, config = {}) {
   const options = config.evolution ?? (profile?.dir && {
     directory: join(profile.dir, 'skill-evolution'), owner: null,
   });
-  const evolution = options ? await (await import('./src/evolution.js')).mountEvolution(ctx, options, projection) : null;
+  const evolution = options ? await (await import('./src/evolution.js')).mountEvolution(ctx, { ...options,
+    captureReviewReplay: config.captureReviewReplay === true || options.captureReviewReplay === true,
+  }, projection) : null;
   if (evolution) ctx.commands.register({
     name: 'skill-review', description: 'Run an immediate skill evolution review',
     handler: async ({ agent, signal }) => result(await evolution.run(agent, 'manual', signal)),

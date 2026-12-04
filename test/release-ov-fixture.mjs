@@ -21,8 +21,8 @@ function markdownFromArchive(bytes) {
   return bytes.toString('utf8', start, start + size);
 }
 
-export async function startWriterFixture() {
-  let body = baseline;
+export async function startWriterFixture({ initialBody = baseline, failFirstReadback = true } = {}) {
+  let body = initialBody;
   let uploaded;
   let conflictOnReadback = false;
   const writes = [];
@@ -65,7 +65,7 @@ export async function startWriterFixture() {
           body = uploaded;
           uploaded = undefined;
           writes.push('replace');
-          if (writes.length === 2) conflictOnReadback = true;
+          if (failFirstReadback && writes.length === 2) conflictOnReadback = true;
           return json({});
         }
         case 'POST /api/v1/skills/find':

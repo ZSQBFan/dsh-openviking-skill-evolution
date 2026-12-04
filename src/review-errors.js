@@ -41,6 +41,7 @@ const MESSAGE_CODES = new Map([
   ['Skill package exceeds supported snapshot limits', 'ov_skill_snapshot_limits_exceeded'],
   ['Skill changed during the snapshot', 'ov_skill_snapshot_changed'],
   ['Skill Markdown differs from the manifest', 'ov_skill_markdown_mismatch'],
+  ['Skill Markdown is not valid UTF-8', 'ov_skill_markdown_invalid_utf8'],
   ['Skill Markdown is absent from the manifest', 'ov_skill_markdown_missing'],
   ['OpenViking did not accept the temporary archive', 'ov_temp_archive_rejected'],
   ['Unexpected skill index response', 'ov_skill_index_invalid'],
@@ -101,3 +102,14 @@ export function reviewStreamErrorCode(error, signal) {
   if (LLM_CODES.has(error?.code)) return error.code;
   return normalizeReviewErrorCode(error?.message) ?? normalizeReviewErrorCode(error?.code) ?? 'unexpected_error';
 }
+
+// Only diagnostics constructed here by the reviewer or writer enter the trace.
+const diagnosticDetails = new WeakMap();
+
+export function reviewDiagnosticError(message, detail) {
+  const error = Error(message);
+  diagnosticDetails.set(error, detail);
+  return error;
+}
+
+export const reviewDiagnosticDetail = error => diagnosticDetails.get(error);

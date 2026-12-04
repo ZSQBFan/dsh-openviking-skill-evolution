@@ -1,8 +1,11 @@
+import { reviewDiagnosticError } from './review-errors.js';
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { skillArchive, validPackagePath } from './skill-archive.js';
 
 export class SkillSnapshotConflict extends Error {}
+
+export const hasSkillPrivacyReferences = body => /\{\{\s*ov_privacy:/i.test(body ?? '');
 
 const MAX_BYTES = 16 * 1024 * 1024;
 const sha256 = data => createHash('sha256').update(data).digest('hex');
@@ -77,9 +80,12 @@ export function createOpenVikingAdapter({ origin, managedUri, mode, apiKey, nati
     }
   }
   async function detailOfSkill(root = target, name = skill) {
-    const query = new URLSearchParams({ target_uri: root, level: '2', include_files: 'true', include_integrity: 'true', include_source: 'true' });
+    // The detail body can expand privacy references. Request only metadata and verify stored bytes against the manifest.
+    const query = new URLSearchParams({ target_uri: root, level: '0', include_content: 'false',
+      include_files: 'true', include_integrity: 'true', include_source: 'true' });
     const detail = await json('skill_detail', `/api/v1/skills/${encodeURIComponent(name)}?${query}`);
     if (detail.root_uri !== `${root}/${name}`) throw Error('Unexpected skill package');
+    if (!Array.isArray(detail.files) || detail.files.length > 255) throw Error('Incomplete skill package manifest');
     return detail;
   }
   async function readPackage(root, name) {
@@ -89,12 +95,10 @@ export function createOpenVikingAdapter({ origin, managedUri, mode, apiKey, nati
       throw error;
     });
     if (detail === null) return null;
-    if (typeof detail.content !== 'string' || !Array.isArray(detail.files) || detail.files.length > 255 ||
-        sha256(detail.content) !== detail.content_sha256) throw Error('Incomplete skill package manifest');
     const files = new Map();
     const directories = [];
     let total = 0;
-    let bodyVerified = false;
+    let body;
     const seen = new Set();
     for (const item of detail.files) {
       const path = item.path;
@@ -110,14 +114,18 @@ export function createOpenVikingAdapter({ origin, managedUri, mode, apiKey, nati
       }
       const query = new URLSearchParams({ uri: item.uri });
       const bytes = Buffer.from(await (await request('file_download', `/api/v1/content/download?${query}`)).arrayBuffer());
-      if (bytes.length !== item.size || sha256(bytes) !== item.sha256) throw Error('Skill changed during the snapshot');
+      const sizeMatches = bytes.length === item.size;
+      if (!sizeMatches || sha256(bytes) !== item.sha256) throw reviewDiagnosticError('Skill changed during the snapshot', {
+        operation: 'file_download', fileKind: path === 'SKILL.md' ? 'skill_markdown' : 'attachment',
+        expectedBytes: item.size, receivedBytes: bytes.length, issue: sizeMatches ? 'digest_mismatch' : 'size_mismatch',
+      });
       if (path === 'SKILL.md') {
-        if (sha256(bytes) !== detail.content_sha256) throw Error('Skill Markdown differs from the manifest');
-        bodyVerified = true;
+        body = bytes.toString('utf8');
+        if (!Buffer.from(body, 'utf8').equals(bytes)) throw Error('Skill Markdown is not valid UTF-8');
       } else files.set(path, bytes.toString('base64'));
     }
-    if (!bodyVerified) throw Error('Skill Markdown is absent from the manifest');
-    return { body: detail.content, files: Object.fromEntries(files), metadata: { directories: directories.sort(), source: detail.source ?? null } };
+    if (body === undefined) throw Error('Skill Markdown is absent from the manifest');
+    return { body, files: Object.fromEntries(files), metadata: { directories: directories.sort(), source: detail.source ?? null } };
   }
 
   async function upload(next, signal) {
@@ -210,9 +218,11 @@ export function createOpenVikingAdapter({ origin, managedUri, mode, apiKey, nati
       requireManaged(uri);
       return (await indexedSkills(target)).length === 0;
     },
-    async preflight(uri, next) {
+    async preflight(uri, next, previous) {
       requireManaged(uri);
-      if (/\{\{\s*ov_privacy:/i.test(next?.body ?? '')) throw Error('Skill privacy references are outside write scope');
+      if (hasSkillPrivacyReferences(next?.body) || hasSkillPrivacyReferences(previous?.body)) {
+        throw Error('Skill privacy references are outside write scope');
+      }
       await assertNoSkillPrivacy();
     },
     async replace(uri, next, previous, signal) {
@@ -229,7 +239,11 @@ export function createOpenVikingAdapter({ origin, managedUri, mode, apiKey, nati
     async verifyIndex(uri, snapshot) {
       requireManaged(uri);
       const detail = await detailOfSkill();
-      if (detail.content_sha256 !== sha256(snapshot.body)) return false;
+      const definitions = detail.files.filter(item => item?.path === 'SKILL.md');
+      if (definitions.length !== 1) return false;
+      const [definition] = definitions;
+      if (definition.uri !== uri || definition.is_dir !== false ||
+          definition.size !== Buffer.byteLength(snapshot.body) || definition.sha256 !== sha256(snapshot.body)) return false;
       return (await indexedSkills(packageUri)).some(item => item.description === detail.description);
     },
   };

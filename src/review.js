@@ -1,3 +1,4 @@
+import { reviewDiagnosticError } from './review-errors.js';
 import { createHash } from 'node:crypto';
 import { isSkillUri } from './evidence.js';
 
@@ -36,7 +37,10 @@ export function buildReplacementDiff(base, uri, replacement) {
   for (let i = firstBodyLine; i <= source.length - before.length; i++) {
     if (before.every((line, offset) => source[i + offset].replace(/\r?\n$/, '') === line)) matches.push(i);
   }
-  if (matches.length !== 1) throw Error('reviewer_replacement_not_unique');
+  if (matches.length !== 1) throw reviewDiagnosticError('reviewer_replacement_not_unique', {
+    matchCount: matches.length, firstMatchingLines: matches.slice(0, 8).map(index => index + 1),
+    beforeLineCount: before.length, baseLineCount: source.length,
+  });
   const [start] = matches;
   const original = source.slice(start, start + before.length);
   const endpoint = original.at(-1);

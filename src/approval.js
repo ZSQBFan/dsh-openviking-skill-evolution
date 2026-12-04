@@ -3,7 +3,7 @@ import { mkdir, open, readFile, rename, unlink } from 'node:fs/promises';
 import { isAbsolute, join, resolve } from 'node:path';
 import { applyAttachmentOperations, validateAttachmentOperations } from './attachments.js';
 import { isSkillUri } from './evidence.js';
-import { SkillSnapshotConflict } from './ov-adapter.js';
+import { hasSkillPrivacyReferences, SkillSnapshotConflict } from './ov-adapter.js';
 import { normalizeOvRequest, normalizeReviewErrorCode, reviewStreamErrorCode } from './review-errors.js';
 import { skillArchive } from './skill-archive.js';
 import * as review from './review.js';
@@ -246,7 +246,7 @@ export function createApprovalService({ directory, managedUri, adapter, onVerifi
       }
       const from = restoring ? record.after : record.before;
       const to = restoring ? record.before : record.after;
-      await adapter.preflight?.(managedUri, to);
+      await adapter.preflight?.(managedUri, to, from);
       const live = await readSnapshot();
       if (snapshotHash(live) !== snapshotHash(from)) return conflict(record, restoring, persist);
       input.signal?.throwIfAborted();
@@ -310,6 +310,9 @@ export function createApprovalService({ directory, managedUri, adapter, onVerifi
           return { status: 'invalid_proposal' };
         }
         const before = await readSnapshot();
+        if (!creating && hasSkillPrivacyReferences(before?.body)) {
+          return { status: 'needs_review', reason: 'ov_skill_privacy_references' };
+        }
         if (creating ? before !== null : !before || digest(before.body) !== proposal.baseSha256) return { status: 'conflict' };
         const withBody = creating
           ? { body: review.applyCreateDiff(proposal.diff, managedUri), files: {}, metadata: { directories: [], source: { type: 'skill_evolution' } } }

@@ -40,15 +40,26 @@ test('reviewer output is strict and evidence must be committed', () => {
   assert.deepEqual(JSON.parse(JSON.stringify(buildEvidencePacket(secretState))), [{ seq: 2, type: 'tool/call', text: 'password: [redacted]', tool: 'fixture' }]);
 });
 
-test('fence compatibility still rejects narration, multiple values and invalid schemas', () => {
+test('one explicit JSON fence tolerates surrounding prose, while ambiguous output stays invalid', () => {
   const verdict = { decision: 'no_change', reason: 'No change', evidence: [{ seq: 101, kind: 'user/message' }] };
   const fenced = '```json\n' + JSON.stringify(verdict) + '\n```';
-  for (const value of [`Here is the verdict:\n${fenced}`, `${fenced}\n${fenced}`,
-    fenced.replace('\n```', ' {}\n```')]) {
+  assert.deepEqual(parseReviewerOutput(`Here is the verdict:\n\n${fenced}\n\nNo edits were needed.`), verdict);
+  for (const value of [`${fenced}\n${fenced}`, `${fenced}\n${JSON.stringify(verdict)}`,
+    `Example: ${JSON.stringify(verdict)}\n${fenced}`, fenced.replace('\n```', ' {}\n```'),
+    fenced.replace('```json', '```python'), `${fenced}\n~~~json\nignored\n~~~`]) {
     assert.throws(() => parseReviewerOutput(value), /reviewer_output_not_json/);
   }
   assert.throws(() => parseReviewerOutput(fenced.replace('101', '-1')), /reviewer_evidence_invalid/);
   assert.throws(() => parseReviewerOutput(fenced.replace('No change', 'x'.repeat(65_536))), /reviewer_output_too_large/);
+});
+
+test('minimal no-write verdicts require only a decision', () => {
+  for (const decision of ['no_change', 'reject']) {
+    assert.deepEqual(parseReviewerOutput(decision), { decision, evidence: [] });
+    assert.deepEqual(parseReviewerOutput(JSON.stringify({ decision })), { decision, evidence: [] });
+  }
+  assert.throws(() => parseReviewerOutput('approve'), /reviewer_output_not_json/);
+  assert.throws(() => parseReviewerOutput('{"decision":"approve"}'), /reviewer_evidence_required/);
 });
 
 test('DSH adapter uses zero-tool ctx.llm.stream contract', async () => {

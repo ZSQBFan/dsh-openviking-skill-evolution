@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { skillManageTool } from './skill-tool.js';
 import { automaticReviewProjection, buildEvidencePacket, createDshReviewAdapter, parseReviewerOutput, projectReviewPolicy, reviewerOperationToProposal } from './automatic-review.js';
 import { createCurator } from './curator.js';
-import { normalizeOvRequest, reviewStreamErrorCode } from './review-errors.js';
+import { normalizeOvRequest, reviewDiagnosticDetail, reviewDiagnosticError, reviewStreamErrorCode } from './review-errors.js';
 import { createReviewStreamLog, createReviewStreamTrace } from './review-stream-log.js';
 import { applicableAttempt, canAutomaticallyRetry, consumesReviewEvidence, isFailureOutcome, matchingFailureTimes, MAX_AUTOMATIC_RETRIES, retryReviewDecision } from './review-retry.js';
 import { mountDashboard } from './dashboard.js';
@@ -128,13 +128,21 @@ function validateProposal(proposal, state, belongs) {
   return proposal;
 }
 
-function bindProposal(parsed, packet, state, sessionId, belongs) {
-  const seen = new Map(packet.map(event => [event.seq, event.type]));
-  if (!parsed.evidence.every(item => seen.get(item.seq) === item.kind)) throw Error('reviewer_evidence_uncommitted');
+function bindProposal(parsed, packet, state, sessionId, belongs, checkpoint) {
   if (parsed.decision !== 'approve') return null;
-  if (!parsed.evidence.some(item => ['user/message', 'tool/result'].includes(item.kind))) throw Error('reviewer_learning_evidence_required');
+  checkpoint('bind_evidence');
+  const seen = new Map(packet.map(event => [event.seq, event.type]));
+  const mismatches = parsed.evidence.filter(({ seq, kind }) => !seen.has(seq) || (kind !== undefined && seen.get(seq) !== kind));
+  if (mismatches.length) throw reviewDiagnosticError('reviewer_evidence_uncommitted', {
+    references: mismatches.map(({ seq }) => ({ seq, issue: seen.has(seq) ? 'kind_mismatch' : 'not_in_packet' })),
+  });
+  const sequences = parsed.evidence.map(item => item.seq);
+  if (!sequences.some(seq => ['user/message', 'tool/result'].includes(seen.get(seq)))) throw Error('reviewer_learning_evidence_required');
+  checkpoint('compile_proposal');
   const operation = compileReviewOperation(parsed.proposal, state);
-  const proposal = reviewerOperationToProposal(operation, { evidence: { sessionId, sequences: parsed.evidence.map(item => item.seq) } });
+  checkpoint('convert_proposal');
+  const proposal = reviewerOperationToProposal(operation, { evidence: { sessionId, sequences } });
+  checkpoint('validate_proposal');
   return validateProposal(proposal, state, belongs);
 }
 
@@ -246,14 +254,21 @@ export async function mountEvolution(ctx, options, evidence) {
     let outcome;
     let provider;
     let model;
-    let trace;
-    let traceId;
+    const trace = createReviewStreamTrace({ captureReplay: options.captureReviewReplay === true });
+    const traceId = randomUUID();
+    const checkpoints = [];
+    const checkpoint = step => checkpoints.push({ step, elapsedMs: Date.now() - started });
+    let packetSummary;
+    let modelDecision;
+    let proposal;
+    let diagnosticDetail;
     let stage = 'prepare';
     let evidenceBytes;
     try {
+      checkpoint('prepare');
       signal.throwIfAborted();
       const drafts = listReviewCandidates(snapshot, sessionId).candidates.filter(item => item.status === 'ready');
-      let proposal = drafts.length === 1 ? review(snapshot, sessionId, drafts[0].uri) : null;
+      proposal = drafts.length === 1 ? review(snapshot, sessionId, drafts[0].uri) : null;
       if (!proposal?.proposalId || (previous && proposal.evidence.userSeq <= previous.seq)) proposal = null;
       if (!proposal && policy?.committedEvidence?.length) {
         const override = { provider: config.provider.trim(), model: config.model.trim() };
@@ -277,12 +292,14 @@ export async function mountEvolution(ctx, options, evidence) {
           outcome = { status: 'no_change' };
           return outcome;
         }
+        checkpoint('resolve_connection');
         const active = await governance.connection();
         const owner = options.owner ?? active?.owner;
         let reviewState = snapshot;
         const repeated = source === 'automatic' && workflow?.current.status === 'completed' && workflow.signal?.repeated === true;
         let catalog;
         if (repeated && config.workflow.writeRouting === 'auto') {
+          checkpoint('lookup_catalog');
           const reader = active?.writer && owner && (active.writer.adapter ?? createOpenVikingAdapter({
             ...active.writer, managedUri: `viking://user/${owner}/skills/workflow-index/SKILL.md`,
           }));
@@ -306,16 +323,24 @@ export async function mountEvolution(ctx, options, evidence) {
         const workflowContext = repeated ? { repeated: true, successCount: workflow.signal.successCount,
           threshold: workflow.signal.threshold, ...(catalog && { catalogSize: catalog.candidates.length }) } : undefined;
         evidenceBytes = Buffer.byteLength(JSON.stringify({ events: packet, bases, owner, ...(workflowContext && { workflow: workflowContext }) }));
-        trace = createReviewStreamTrace();
-        traceId = randomUUID();
+        packetSummary = { events: packet.map(({ seq, type }) => ({ seq, type })),
+          bases: bases.map(({ seq, sha256, bodyExcerpt, truncated, support, supportIncomplete }) => ({
+            seq, sha256, excerptBytes: Buffer.byteLength(bodyExcerpt), truncated,
+            supportCount: support?.length, supportIncomplete,
+          })), catalog: Boolean(catalog) };
         stage = 'stream';
+        checkpoint('stream');
         const reviewer = createDshReviewAdapter({ llm, provider, model, sessionId });
-        const output = await reviewer({ packet, bases, owner, workflow: workflowContext, signal, onChunk: trace.onChunk });
+        const output = await reviewer({ packet, bases, owner, workflow: workflowContext, signal, onChunk: trace.onChunk, onRequest: trace.onRequest });
+        trace.onOutput(output);
         signal.throwIfAborted();
         stage = 'validate';
+        checkpoint('parse_output');
         const parsed = parseReviewerOutput(output, { catalog: Boolean(catalog) });
-        proposal = bindProposal(parsed, packet, reviewState, sessionId, uri => governance.belongs(uri, active));
+        modelDecision = parsed.decision;
+        proposal = bindProposal(parsed, packet, reviewState, sessionId, uri => governance.belongs(uri, active), checkpoint);
         if (catalog) {
+          checkpoint('check_coverage');
           outcome = resolveWorkflowCoverage(bases, parsed.coverage, proposal, owner);
           if (outcome) return outcome;
           if (active.current?.() === false) {
@@ -327,7 +352,7 @@ export async function mountEvolution(ctx, options, evidence) {
           return outcome;
         }
       }
-      if (proposal) stage = 'submit';
+      if (proposal) { stage = 'submit'; checkpoint('submit'); }
       outcome = proposal ? await submitProposal(proposal, config, signal, 'created_by_review') : { status: 'no_change' };
       if (outcome.status === 'cancelled') signal.throwIfAborted();
       return outcome;
@@ -335,6 +360,7 @@ export async function mountEvolution(ctx, options, evidence) {
       const errorCode = reviewStreamErrorCode(error, signal);
       const status = errorCode === 'TimeoutError' ? 'timed_out' : errorCode === 'AbortError' ? 'cancelled' : 'failed';
       const ovRequest = normalizeOvRequest(error?.ovRequest);
+      diagnosticDetail = reviewDiagnosticDetail(error);
       outcome = { status, reason: errorCode, errorCode, stage, ...(ovRequest && { ovRequest }) };
       return outcome;
     } finally {
@@ -350,9 +376,14 @@ export async function mountEvolution(ctx, options, evidence) {
           await governance.log(row);
           rememberRun(row);
           if (trace) {
-            await streamLog.write({ version: 1, traceId, at, durationMs, sessionId, source, seq, status: outcome.status,
-              stage, errorCode: outcome.errorCode, ovRequest: outcome.ovRequest ?? outcome.diagnostic?.ovRequest,
-              evidenceBytes, ...trace.snapshot() }).catch(logWarning);
+            await streamLog.write({ version: 2, traceId, at, durationMs, sessionId, source, seq, status: outcome.status,
+              stage, errorCode: outcome.errorCode ?? outcome.diagnostic?.errorCode,
+              ovRequest: outcome.ovRequest ?? outcome.diagnostic?.ovRequest, diagnosticStage: outcome.diagnostic?.stage,
+              provider, model, settingsRevision: config.revision, mode: config.mode, failureCount: row.failureCount,
+              evidenceBytes, packet: packetSummary, checkpoints, modelDecision, detail: diagnosticDetail,
+              proposalId: outcome.proposalId ?? proposal?.proposalId, proposalAction: proposal?.action,
+              ...trace.snapshot(isFailureOutcome(row) || ['write_unconfirmed', 'conflict', 'index_unconfirmed'].includes(row.status)),
+            }).catch(logWarning);
           }
         }
       } finally {
@@ -435,13 +466,15 @@ export async function mountEvolution(ctx, options, evidence) {
   });
   ctx.effect(() => {
     const interval = setInterval(() => background(async () => (await getCurator(await governance.connection())).scan()), 60_000);
+    const logCleanup = setInterval(() => { void streamLog.prune().catch(logWarning); }, 60 * 60 * 1000);
+    logCleanup.unref?.();
     interval.unref?.();
     const stopVerification = governance.startVerification({ signal: scope.signal,
       onVerified: async (proposal, active) => {
         if (proposal.action === 'create') await (await getCurator(active)).adopt(proposal.uri, 'created_by_review');
       },
     });
-    return () => { scope.abort(); stopVerification(); clearInterval(interval); clearTimeout(queueTimer); for (const timer of timers) clearTimeout(timer); };
+    return () => { scope.abort(); stopVerification(); clearInterval(interval); clearInterval(logCleanup); clearTimeout(queueTimer); for (const timer of timers) clearTimeout(timer); };
   }, 'skill-evolution-runtime');
 
   async function submitProposal(proposal, config, signal, source) {

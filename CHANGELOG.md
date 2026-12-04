@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.2
+
+- Record review checkpoints, stream summaries and precise validation diagnostics, including missing proposal fields and replacement match counts. Retain logs for seven days, with limits of 256 files and 16 MiB per profile.
+- Add opt-in local capture of the model input and final output for failed reviews. Default diagnostics contain metadata only.
+- Read skill Markdown from verified package bytes and keep skills with privacy references out of automatic writes.
+- Accept short no-change or reject decisions and numeric references to evidence supplied in the current review.
+
 ## 0.3.1
 
 - Keep queued automatic reviews through cooldown and retry transient preparation or streaming failures with a bounded backoff.

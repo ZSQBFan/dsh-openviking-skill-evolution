@@ -1,18 +1,20 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { applyCreateDiff, applySkillDiff } from '../src/review.js';
-import { mkdir, mkdtemp, readFile, readdir, rm, utimes, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, utimes, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { mountEvolution } from '../src/evolution.js';
+import { parseReviewerOutput } from '../src/automatic-review.js';
+import { createReviewStreamLog } from '../src/review-stream-log.js';
 import { createGovernance } from '../src/governance.js';
 import { createOpenVikingAdapter } from '../src/ov-adapter.js';
 
 async function fixture(t, chunks, { evidence = [], onRequest, settings = {}, events: eventFixture, agents = [], sessionEvents,
   sessionRoute = { provider: 'session-provider', model: 'session-model' },
-  expectedRoute = { provider: 'fixture-provider', model: 'fixture-model' }, writer } = {}) {
+  expectedRoute = { provider: 'fixture-provider', model: 'fixture-model' }, writer, captureReviewReplay } = {}) {
   const directory = await mkdtemp(join(tmpdir(), 'skill-review-log-'));
   const logDirectory = join(directory, 'review-stream');
   const hooks = {};
@@ -44,7 +46,7 @@ async function fixture(t, chunks, { evidence = [], onRequest, settings = {}, eve
       } };
     } },
   };
-  const mount = () => mountEvolution(ctx, { directory, owner: 'fixture', writer, settings: {
+  const mount = () => mountEvolution(ctx, { directory, owner: 'fixture', writer, captureReviewReplay, settings: {
     mode: 'approval', provider: 'fixture-provider', model: 'fixture-model', ...settings,
   } }, { stateOf: () => ({ evidence }) });
   return { directory, logDirectory, agent, mount, hooks, events };
@@ -149,6 +151,29 @@ test('a single JSON fence in the final text is accepted after reasoning deltas',
   const f = await fixture(t, [mixed[0], { type: 'text-delta', text: '```json\r\n' }, mixed[1],
     { type: 'text-delta', text: '\r\n```\n' }, mixed[2]]);
   assert.deepEqual(await (await f.mount()).run(f.agent, 'automatic'), { status: 'no_change' });
+});
+
+test('automatic review accepts minimal and fenced verdicts with historical stream counts', async t => {
+  for (const [reasoningCount, textCount, text] of [
+    [764, 39, 'PRIVATE_ANSWER\n```json\n' + verdict + '\n```'],
+    [141, 27, '          no_change          '],
+  ]) await t.test(`${reasoningCount} reasoning and ${textCount} text deltas`, async sub => {
+    const chunks = [
+      { type: 'block-start', index: 0 },
+      ...Array.from({ length: reasoningCount }, () => ({ type: 'reasoning-delta', index: 0, text: 'PRIVATE_REASONING' })),
+      { type: 'block-end', index: 0 }, { type: 'block-start', index: 1 },
+      ...Array.from({ length: textCount }, (_, i) => ({ type: 'text-delta', index: 1,
+        text: text.slice(Math.floor(i * text.length / textCount), Math.floor((i + 1) * text.length / textCount)) })),
+      { type: 'block-end', index: 1 }, { type: 'usage' }, mixed[2],
+    ];
+    const f = await fixture(sub, chunks);
+    assert.deepEqual(await (await f.mount()).run(f.agent, 'automatic'), { status: 'no_change' });
+    const trace = await readTrace(f.logDirectory);
+    assert.equal(trace.counts['reasoning-delta'], reasoningCount);
+    assert.equal(trace.counts['text-delta'], textCount);
+    assert.equal(trace.textBytes, Buffer.byteLength(text));
+    assert.equal(trace.finish, 'stop');
+  });
 });
 
 test('invalid output logs a stable error code and bounds the event sample', async t => {
@@ -264,6 +289,74 @@ test('a pre-write conflict leaves the same evidence reviewable after remount', a
   assert.equal(reviews, 2);
 });
 
+test('snapshot reads stored Markdown and holds privacy-backed updates without writing', async t => {
+  const ref = '{{ov_privacy:fixture:viking://~/privacy/credential/example#/values/token}}';
+  const stored = base.replace('Unchanged.', `Unchanged. ${ref}`);
+  const projected = stored.replace(ref, 'PRIVATE_FIXTURE_VALUE');
+  const sha = value => createHash('sha256').update(value).digest('hex');
+  const requests = [];
+  let fileBytes = Buffer.from(stored);
+  let invalidDownload = false;
+  let invalidManifest = false;
+  let includeProjection = true;
+  const server = createServer((req, res) => {
+    const url = new URL(req.url, 'http://127.0.0.1');
+    requests.push([req.method, url]);
+    if (req.method === 'GET' && url.pathname === '/api/v1/skills/demo') {
+      return res.end(JSON.stringify({ status: 'ok', result: {
+        root_uri: uri.slice(0, -'/SKILL.md'.length), description: 'Demo',
+        ...(includeProjection && { content: projected, content_sha256: sha(projected) }),
+        files: [{ path: 'SKILL.md', uri, is_dir: false, size: fileBytes.length,
+          sha256: sha(invalidManifest ? projected : fileBytes) }],
+      } }));
+    }
+    if (req.method === 'GET' && url.pathname === '/api/v1/content/download') {
+      return res.end(invalidDownload ? stored.replace('Unchanged.', 'Substituted') : fileBytes);
+    }
+    if (req.method === 'POST' && url.pathname === '/api/v1/skills/find') {
+      return res.end(JSON.stringify({ status: 'ok', result: { skills: [{ uri, description: 'Demo' }] } }));
+    }
+    res.writeHead(500).end();
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const adapter = createOpenVikingAdapter({ origin: `http://127.0.0.1:${server.address().port}`,
+    managedUri: uri, mode: 'native-verified-readback' });
+  const f = await fixture(t, answer({ action: 'patch', uri, baseSha256: sha(projected), reason: 'Grounded change',
+    replacement: { before: ['Old instruction.'], after: ['New instruction.'] } }), {
+    writer: { adapter }, settings: { mode: 'auto' },
+    evidence: [{ type: 'tool/result', seq: 0, uri, body: projected, requestedUris: [uri] }],
+  });
+  const result = await (await f.mount()).run(f.agent, 'automatic');
+  assert.equal(result.status, 'needs_review', JSON.stringify(result));
+  assert.equal(result.reason, 'ov_skill_privacy_references');
+  const localFiles = await readdir(f.directory);
+  assert(!localFiles.includes('approvals.json') && !localFiles.includes('native'));
+  const ledger = await readFile(join(f.directory, 'governance.json'), 'utf8');
+  assert.doesNotMatch(ledger, /PRIVATE_FIXTURE_VALUE/);
+  assert.equal(JSON.parse(ledger).runs[0].reason, result.reason);
+  assert.equal((await readTrace(f.logDirectory)).status, 'needs_review');
+  assert(requests.every(([method]) => method === 'GET'));
+
+  includeProjection = false;
+  const snapshot = await adapter.read(uri);
+  assert.equal(snapshot.body, stored);
+  assert.equal(await adapter.verifyIndex(uri, snapshot), true);
+  assert.equal(await adapter.verifyIndex(uri, { ...snapshot, body: projected }), false);
+  const details = requests.filter(([, url]) => url.pathname === '/api/v1/skills/demo');
+  assert(details.every(([, url]) => url.searchParams.get('include_content') === 'false' &&
+    url.searchParams.get('include_integrity') === 'true'));
+  invalidDownload = true;
+  await assert.rejects(adapter.read(uri), /Skill changed during the snapshot/);
+  invalidDownload = false;
+  invalidManifest = true;
+  await assert.rejects(adapter.read(uri), /Skill changed during the snapshot/);
+  invalidManifest = false;
+  fileBytes = Buffer.from([0xff]);
+  await assert.rejects(adapter.read(uri), /Skill Markdown is not valid UTF-8/);
+  await assert.rejects(adapter.preflight(uri, { body: base }, snapshot), /Skill privacy references are outside write scope/);
+});
+
 test('a rejected snapshot request records only its HTTP status and operation', async t => {
   const server = createServer((_req, res) => res.writeHead(400).end('PRIVATE_RESPONSE'));
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
@@ -294,6 +387,35 @@ test('manual review quotes an older base and produces an exact patch without mod
   assert(!request.bases[0].bodyExcerpt.includes('description: Demo'));
   const proposal = await getShadow(f);
   assert.equal(applySkillDiff(base, proposal.diff, uri), base.replace('Old instruction.', 'Check the result.\r\nRecord the outcome.'));
+});
+
+test('short approval evidence must still identify an actual learning event', async t => {
+  const proposal = { action: 'patch', uri, baseSha256, reason: 'Use checked steps',
+    replacement: { before: ['Old instruction.'], after: ['Check the result.'] } };
+  const events = [{ type: 'user/message', seq: 1, data: {} }, { type: 'assistant/message', seq: 2, data: {} }];
+  for (const [label, evidence, proposalOverride, expectedError] of [
+    ['committed user event', [1], {}, undefined],
+    ['absent event', [99], {}, 'reviewer_evidence_uncommitted'],
+    ['wrong event kind', [{ seq: 1, kind: 'tool/result' }], {}, 'reviewer_evidence_uncommitted'],
+    ['assistant event alone', [2], {}, 'reviewer_learning_evidence_required'],
+    ['stale baseline', [1], { baseSha256: '0'.repeat(64) }, 'reviewer_stale_base'],
+  ]) await t.test(label, async sub => {
+    const text = JSON.stringify({ decision: 'approve', evidence, proposal: { ...proposal, ...proposalOverride } });
+    const f = await fixture(sub, [{ type: 'text-delta', text: `Result:\n\n\`\`\`json\n${text}\n\`\`\`` }], {
+      events, evidence: [{ type: 'tool/result', seq: 0, uri, body: base, requestedUris: [uri] }],
+    });
+    const outcome = await (await f.mount()).run(f.agent, 'automatic');
+    const shadow = await getShadow(f);
+    if (expectedError) {
+      assert.equal(outcome.stage, 'validate');
+      assert.equal(outcome.errorCode, expectedError);
+      assert.equal(shadow, undefined);
+    } else {
+      assert.equal(outcome.status, 'shadow');
+      assert.deepEqual(shadow.evidence.sequences, [1]);
+      assert.equal(applySkillDiff(base, shadow.diff, uri), base.replace('Old instruction.', 'Check the result.'));
+    }
+  });
 });
 
 test('structured replacement rejects a duplicate anchor without recording a draft', async t => {
@@ -629,4 +751,88 @@ test('log storage failures leave a valid review outcome intact', async t => {
   const { run } = await f.mount();
   assert.equal((await run(f.agent, 'automatic')).status, 'no_change');
   assert.equal(await readFile(f.logDirectory, 'utf8'), 'ordinary file');
+});
+
+
+test('trace distinguishes missing proposal fields without persisting their values', async t => {
+  const output = JSON.stringify({ decision: 'approve', reason: 'PRIVATE_ANSWER', evidence: [1],
+    proposal: { action: 'patch', uri: 'PRIVATE_URI' } });
+  const f = await fixture(t, Array.from({ length: 200 }, () => mixed[0]).concat([
+    { type: 'text-delta', text: output }, mixed[2],
+  ]), { events: [{ seq: 1, type: 'user/message', text: 'PRIVATE_INPUT' }] });
+  const { run } = await f.mount();
+  assert.equal((await run(f.agent, 'automatic')).errorCode, 'reviewer_operation_incomplete');
+  const trace = await readTrace(f.logDirectory);
+  assert.equal(trace.version, 2);
+  assert.equal(trace.provider, 'fixture-provider');
+  assert.equal(trace.model, 'fixture-model');
+  assert.equal(trace.checkpoints.at(-1).step, 'parse_output');
+  assert.deepEqual(trace.detail, { fields: [{ field: 'reason', issue: 'missing' }] });
+  assert.deepEqual(trace.packet.events, [{ seq: 1, type: 'user/message' }]);
+  assert.equal(trace.output.sha256, createHash('sha256').update(output).digest('hex'));
+  assert.equal(trace.counts['reasoning-delta'], 200);
+  assert(trace.events.some(item => item.type === 'text-delta'));
+  assert.equal(trace.events.at(-1).type, 'finish');
+});
+
+test('optional local replay reproduces malformed output and is omitted for successful runs', async t => {
+  const output = '# PRIVATE_MARKDOWN';
+  const f = await fixture(t, [mixed[0], { type: 'text-delta', text: output }, mixed[2]], {
+    captureReviewReplay: true,
+    events: [{ seq: 1, type: 'user/message', text: 'PRIVATE_INPUT' }],
+  });
+  assert.equal((await (await f.mount()).run(f.agent, 'manual')).errorCode, 'reviewer_output_not_json');
+  const [file] = await readdir(f.logDirectory);
+  const path = join(f.logDirectory, file);
+  const raw = await readFile(path, 'utf8');
+  const trace = JSON.parse(raw);
+  assert.equal(trace.detail.shape, 'markdown');
+  assert.equal(trace.replay.output, output);
+  assert.equal(trace.replay.outputAvailable, true);
+  assert.equal(JSON.parse(trace.replay.request.user).events[0].text, 'PRIVATE_INPUT');
+  assert.throws(() => parseReviewerOutput(trace.replay.output), { message: trace.errorCode });
+  assert.doesNotMatch(raw, /PRIVATE_REASONING/);
+  assert.equal((await stat(path)).mode & 0o777, 0o600);
+  const success = await fixture(t, mixed, { captureReviewReplay: true });
+  assert.equal((await (await success.mount()).run(success.agent, 'manual')).status, 'no_change');
+  assert.equal((await readTrace(success.logDirectory)).replay, undefined);
+});
+
+test('replacement diagnostics distinguish absent anchors from repeated ones', async t => {
+  const uri = 'viking://user/fixture/skills/check/SKILL.md';
+  const body = '---\nname: check\ndescription: demo\n---\nRepeat this.\nRepeat this.\n';
+  for (const [anchor, locations] of [['Repeat this.', [5, 6]], ['Never this.', []]]) {
+    const output = JSON.stringify({ decision: 'approve', evidence: [1], proposal: { action: 'patch', uri, reason: 'PRIVATE_ANSWER',
+      baseSha256: createHash('sha256').update(body).digest('hex'), replacement: { before: [anchor], after: ['PRIVATE_NEW'] } } });
+    const f = await fixture(t, [{ type: 'text-delta', text: output }, mixed[2]], {
+      evidence: [{ seq: 0, type: 'tool/result', uri, body, requestedUris: [uri] }],
+    });
+    assert.equal((await (await f.mount()).run(f.agent, 'manual')).errorCode, 'reviewer_replacement_not_unique');
+    const trace = await readTrace(f.logDirectory);
+    assert.equal(trace.checkpoints.at(-1).step, 'compile_proposal');
+    assert.equal(trace.detail.matchCount, locations.length);
+    assert.deepEqual(trace.detail.firstMatchingLines, locations);
+  }
+});
+
+test('log byte budget prunes oldest files and skips symbolic links', async t => {
+  const f = await fixture(t, []);
+  await mkdir(f.logDirectory);
+  const name = i => `review-${String(i).padStart(8, '0')}-0000-4000-8000-000000000000.json`;
+  for (let i = 0; i < 16; i++) {
+    const path = join(f.logDirectory, name(i));
+    await writeFile(path, Buffer.alloc(1024 * 1024));
+    const time = new Date(Date.now() - (16 - i) * 1000);
+    await utimes(path, time, time);
+  }
+  const link = join(f.logDirectory, name(99));
+  await symlink(join(f.logDirectory, name(15)), link);
+  await createReviewStreamLog(f.directory).write({ version: 2 });
+  const names = await readdir(f.logDirectory);
+  assert(!names.includes(name(0)));
+  assert(names.includes(name(15)));
+  assert(names.includes(name(99)));
+  const bytes = (await Promise.all(names.filter(value => value !== name(99))
+    .map(async value => (await stat(join(f.logDirectory, value))).size))).reduce((sum, size) => sum + size, 0);
+  assert(bytes < 16 * 1024 * 1024);
 });
