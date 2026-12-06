@@ -124,9 +124,11 @@ export async function apply(ctx) {
       return run;
     },
     settings: ({ revision, ...patch }) => {
-      if (revision !== state.settings.revision) throw Error('stale settings');
+      if (patch.model === 'fixture-conflict') state.settings.revision++;
+      if (revision !== state.settings.revision) return result('settings_conflict');
+      if (patch.correctionWords?.some(word => word.length > 60)) return result('invalid_settings');
       state.settings = { ...state.settings, ...patch, revision: revision + 1 };
-      return result('applied');
+      return { status: 'saved', revision: state.settings.revision };
     },
     preview: () => ({diff: '-old line\\n+new line'}),
     approve: ({ id }) => {
@@ -153,7 +155,9 @@ export async function apply(ctx) {
       const status = restoring ? 'rolled_back' : 'applied';
       Object.assign(proposal, { status, actions: restoring ? ['preview'] : ['preview', 'rollback'],
         history: [{ status: 'index_unconfirmed' }, { status }] });
-      return result(status);
+      if (!restoring) return result(status);
+      state.preservedVersions = state.preservedVersions.filter(item => item.id !== id);
+      return { status, indexConfirmed: false };
     },
     applyDraft: input => {
       if (input.id === 'batch-conflict') return result('conflict');
@@ -163,18 +167,21 @@ export async function apply(ctx) {
       }
       if (Object.keys(input).length !== 1 || input.id !== 'fixture-p2') throw Error('invalid draft application request');
       if (draftAttempts++ === 0) return { status: 'conflict', error: 'fixture-private-diagnostic' };
-      Object.assign(state.proposals[1], { status: 'applied', actions: ['preview'] });
+      Object.assign(state.proposals[1], { status: 'applied', actions: ['preview', 'rollback'] });
       return result('applied');
     },
-    rollback: () => {
-      Object.assign(state.proposals[0], { status: 'rolled_back', actions: ['preview'],
+    rollback: ({ id }) => {
+      const proposal = [...state.proposals, ...state.preservedVersions].find(item => item.id === id);
+      if (!proposal?.actions.includes('rollback')) throw Error('unexpected rollback target');
+      Object.assign(proposal, { status: 'rolled_back', actions: ['preview'],
         history: [{ status: 'index_unconfirmed' }, { status: 'rolled_back' }] });
-      return result('rolled_back');
+      state.preservedVersions = state.preservedVersions.filter(item => item.id !== id);
+      return { status: 'rolled_back', indexConfirmed: false };
     },
     reject: () => { throw Error('disabled action dispatched'); },
     clearProposals: ({ confirm }) => {
       if (confirm !== true) throw Error('missing clear confirmation');
-      state.preservedVersions = state.proposals.filter(item => item.status === 'rolled_back' || item.actions?.includes('verifyWrite'));
+      state.preservedVersions.push(...state.proposals.filter(item => ['applied', 'applying', 'restoring'].includes(item.status)));
       return { status: 'proposals_cleared', count: state.proposals.splice(0).length };
     },
     clearHistory: ({ confirm }) => {
@@ -317,10 +324,13 @@ try {
   }
   const enter = () => keyPress('Enter', 'Enter', 13);
   const panel = `document.querySelector('.ove-dashboard')`;
+  const disclosure = key => `${panel}.querySelector('[data-ove-${key}]')`;
+  const toggle = key => evaluate(`${disclosure(key)}.querySelector('summary').click()`);
   const inPanel = (label) => press(label, `(${panel} ?? document.createElement('div'))`);
   const text = (label) => retry(() => evaluate(`${panel}?.innerText.includes(${JSON.stringify(label)})`), `dashboard text ${label}`);
   const fill = (label, value) => evaluate(`(() => {
-    const input = [...${panel}.querySelectorAll('input,select,textarea')].find(input => input.parentElement.textContent.includes(${JSON.stringify(label)}));
+    const input = [...${panel}.querySelectorAll('input,select,textarea')].find(input =>
+      [...input.labels].some(element => element.textContent.includes(${JSON.stringify(label)})));
     const prototype = Object.getPrototypeOf(input);
     Object.getOwnPropertyDescriptor(prototype, 'value').set.call(input, ${JSON.stringify(value)});
     input.dispatchEvent(new Event(input.tagName === 'SELECT' ? 'change' : 'input', {bubbles: true}));
@@ -331,6 +341,9 @@ try {
     const openSettings = () => evaluate(`(document.activeElement ?? document.body).dispatchEvent(new KeyboardEvent('keydown', { key: ',', code: 'Comma', metaKey: true, altKey: true, bubbles: true, cancelable: true }))`);
     await openSettings();
     await press('技能演进');
+    await text('手动复盘');
+    assert.equal(await evaluate(`${disclosure('manual-review')}.open`), false);
+    await toggle('manual-review');
     await text('打开一个会话，或输入会话 ID 后再运行复盘。');
     await text('未选中会话');
     await text('已检测到连接');
@@ -353,8 +366,55 @@ try {
     throw error;
   }
   await text('技能治理');
+  assert.deepEqual(await evaluate(`[...${panel}.querySelectorAll(':scope > section h2')].map(heading => heading.textContent)`),
+    ['概览', '提案', '运行历史', '复盘设置', '技能治理']);
+  assert.deepEqual(await evaluate(`[...${panel}.querySelectorAll('.ove-overview-status dt')].slice(0, 2).map(row => row.textContent)`),
+    ['OpenViking 记忆连接', '当前会话']);
+  assert.deepEqual(await evaluate(`['review-history', 'processed', 'curator-history'].map(key => ${panel}.querySelector('[data-ove-' + key + ']').closest('.ove-section').querySelector('h2').textContent)`),
+    ['运行历史', '运行历史', '运行历史']);
+  for (const key of ['memory-details', 'pending-proposals', 'review-history', 'processed', 'curator-history', 'manual-review', 'manage-skills']) {
+    assert.equal(await evaluate(`${disclosure(key)}.open`), false, `${key} defaults to collapsed`);
+  }
+  assert.equal(await evaluate(`${panel}.innerText.includes('为此会话检索记忆')`), false);
+  const themeColors = [];
+  for (const scheme of ['light', 'dark']) {
+    await cdp('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-color-scheme', value: scheme }] });
+    await retry(() => evaluate(`document.body.hasAttribute('data-ds-dark-theme') === ${scheme === 'dark'}`), `${scheme} DSH theme`);
+    const styles = await evaluate(`(() => {
+      const root = ${panel};
+      const style = getComputedStyle(root);
+      const button = getComputedStyle(root.querySelector('header button'));
+       const section = getComputedStyle(root.querySelector('.ove-section + .ove-section'));
+       const row = getComputedStyle(root.querySelector('.ove-overview-status .ove-row + .ove-row'));
+      return { fontSize: style.fontSize, lineHeight: style.lineHeight, labelColor: style.color,
+        buttonHeight: button.height, buttonBackground: button.backgroundColor, sectionBorder: section.borderTopColor, rowBorder: row.borderTopColor };
+    })()`);
+    assert.equal(styles.fontSize, '14px');
+    assert.equal(styles.lineHeight, '22px');
+    assert.equal(styles.buttonHeight, '36px');
+    assert.notEqual(styles.buttonBackground, 'rgba(0, 0, 0, 0)');
+    assert.notEqual(styles.sectionBorder, styles.rowBorder);
+    themeColors.push(styles);
+  }
+  assert.notEqual(themeColors[0].labelColor, themeColors[1].labelColor);
+  assert.notEqual(themeColors[0].buttonBackground, themeColors[1].buttonBackground);
+  await cdp('Emulation.setEmulatedMedia', { features: [] });
+  await cdp('Emulation.setDeviceMetricsOverride', { width: 420, height: 780, deviceScaleFactor: 1, mobile: false });
+  assert.equal(await evaluate(`${panel}.scrollWidth <= ${panel}.clientWidth`), true, 'settings fit the narrow panel');
+  await cdp('Emulation.clearDeviceMetricsOverride');
   await text('当前实际行为 · 暂存为本地草稿');
-  assert.deepEqual(await evaluate(`[...${panel}.querySelector('select').options].map(option => option.value)`), ['off', 'approval', 'auto']);
+  await toggle('memory-details');
+  const modeSelect = `${panel}.querySelector('.ove-setting-row select')`;
+  const manualSummary = `${disclosure('manual-review')}.querySelector('summary')`;
+  assert(await evaluate(`${modeSelect}.getBoundingClientRect().top < ${manualSummary}.getBoundingClientRect().top`),
+    'review mode is visually above manual review');
+  await evaluate(`${modeSelect}.focus()`);
+  await keyPress('Tab', 'Tab', 9);
+  assert.equal(await evaluate(`document.activeElement === ${manualSummary}`), true);
+  await keyPress('Tab', 'Tab', 9);
+  assert.equal(await evaluate(`document.activeElement.matches('.ove-advanced summary')`), true);
+  assert.deepEqual(await evaluate(`[...${modeSelect}.options].map(option => option.value)`), ['off', 'approval', 'auto']);
+  await toggle('manual-review');
   await text('未完整设置复盘模型，当前使用来源会话的模型。');
   await cdp('Fetch.enable', { patterns: [{ urlPattern: origin + path + '*', requestStage: 'Request' }] });
   const [paused] = await Promise.all([nextEvent('Fetch.requestPaused'), inPanel('刷新')]);
@@ -367,7 +427,7 @@ try {
   await text('与主机的连接中断。');
   await inPanel('刷新');
   await retry(() => evaluate(`!${panel}.querySelector('[role="alert"]') && !${panel}.querySelector('header button').disabled`), 'dashboard recovered after refresh');
-  for (const copy of ['技能使用情况', '加载次数 · 2', '最近使用', '已检测到连接', '已关联', '为此会话检索记忆', '当前代理', '将会话写入记忆', '没有待写入项目']) await text(copy);
+  for (const copy of ['技能使用情况', '已检测到连接', '已关联', '为此会话检索记忆', '当前代理', '将会话写入记忆', '没有待写入项目']) await text(copy);
   assert.equal(await evaluate(`${panel}.innerText.includes('fixture-ov-diagnostic')`), false);
   await evaluate(`[...${panel}.querySelectorAll('summary')].find(item => item.textContent === '技术详情').click()`);
   await text('fixture-ov-diagnostic');
@@ -380,8 +440,9 @@ try {
   await text('fixture-newest');
   assert.deepEqual((await getHistory()).map(item => item.id), ['fixture-newest', 'fixture-current']);
   const latestRows = kind => `${panel}.querySelector('[data-ove-list="${kind}"]')`;
-  const proposalRow = id => `[...${latestRows('proposals')}.querySelectorAll('li')].find(row => row.querySelector('strong')?.textContent === ${JSON.stringify(id)})`;
-  const processed = `${latestRows('proposals')}.querySelector('details[data-ove-processed]')`;
+  const proposalRow = id => `[...${panel}.querySelectorAll('[data-ove-list=proposals] > li, [data-ove-list=processed-proposals] > li')].find(row => row.querySelector('strong')?.textContent === ${JSON.stringify(id)})`;
+  const processed = disclosure('processed');
+  await toggle('pending-proposals');
   assert.match(await evaluate(`${processed}.querySelector('summary').innerText`), /待核验 \(1\)/);
   assert.equal(await evaluate(`${processed}.open`), false);
   assert.equal(await evaluate(`${proposalRow('fixture-old-write')}.getClientRects().length`), 0);
@@ -402,18 +463,14 @@ try {
   assert.match(await evaluate(`${draftNotice}.innerText`), /已应用/);
   assert.doesNotMatch(await evaluate(`${proposalRow('fixture-p2')}.innerText`), /本地草稿|批准并应用/);
   const visible = node => evaluate(`[...${node}.querySelectorAll('li')].filter(item => item.getClientRects().length).length`);
-  assert.equal(await visible(latestRows('proposals')), 3);
-  assert.equal(await evaluate(`${proposalRow('fixture-p2')}.getClientRects().length`), 0);
-  assert.equal(await evaluate(`${latestRows('proposals')}.innerText.includes('fixture-p5')`), false);
-  const olderProposals = `${latestRows('pending-proposals')}.querySelector('summary')`;
-  await evaluate(`${olderProposals}.click()`);
   assert.equal(await visible(latestRows('proposals')), 4);
+  assert.equal(await evaluate(`${proposalRow('fixture-p2')}.getClientRects().length`), 0);
+  assert.equal(await evaluate(`${proposalRow('fixture-p5')}.getClientRects().length > 0`), true);
   for (const id of ['fixture-p4', 'fixture-p5']) {
     const legacyDraft = await evaluate(`${proposalRow(id)}.innerText`);
     assert.match(legacyDraft, /保存此草稿时未记录原因/);
     assert.doesNotMatch(legacyDraft, /draft_legacy|批准并应用/);
   }
-  await evaluate(`${olderProposals}.click()`);
   for (const sessionId of ['fixture-run-3', 'fixture-run-4', 'fixture-timeout']) {
     await fill('会话 ID', sessionId);
     await inPanel('运行复盘');
@@ -421,6 +478,7 @@ try {
   }
   await text('复盘超时');
   await text('TimeoutError');
+  await toggle('review-history');
   const localTime = await evaluate(`new Date(${JSON.stringify(fixtureTime)}).toLocaleString()`);
   const firstRun = `${latestRows('history')}.querySelector('li')`;
   await retry(() => evaluate(`${firstRun}.querySelector('summary').innerText.includes(${JSON.stringify(localTime)})`), 'local time in the latest run summary');
@@ -429,11 +487,7 @@ try {
     assert.equal(await evaluate(`${firstRun}.innerText.includes(${JSON.stringify(value)})`), true);
   }
   assert.equal(await evaluate(`${panel}.innerText.includes(${JSON.stringify(fixtureTime)})`), false);
-  assert.equal(await visible(latestRows('history')), 3);
-  const runGroups = `${latestRows('history')}.querySelector('details.ove-more')`;
-  assert.equal(await evaluate(`${runGroups}.open`), false);
-  await evaluate(`${runGroups}.querySelector('summary').click()`);
-  assert.equal(await visible(latestRows('history')), 5);
+  assert.equal(await visible(latestRows('history')), 5, 'one disclosure shows every recorded review');
   assert.equal((await getHistory())[0].at, fixtureTime);
   await evaluate(`[...${panel}.querySelectorAll('button')].find(button => button.textContent === '预览').focus()`);
   assert.equal(await evaluate(`document.activeElement.textContent`), '预览');
@@ -452,7 +506,7 @@ try {
   await inPanel('批准');
   await inPanel('取消');
   await inPanel('批准');
-  const skillRow = `[...${latestRows('proposals')}.querySelectorAll('li')].find(row => row.querySelector('strong')?.textContent === ${JSON.stringify(uri)})`;
+  const skillRow = proposalRow(uri);
   async function confirmAndCheckApproval(progressStatus, expectedStatus, action) {
     await cdp('Fetch.enable', { patterns: [{ urlPattern: origin + path + '*', requestStage: 'Request' }] });
     try {
@@ -491,9 +545,7 @@ try {
   assert.equal(await evaluate(`${panel}.querySelector('.ove-advanced').open`), false);
   assert.equal(await evaluate(`${panel}.querySelector('.ove-advanced input').getClientRects().length`), 0);
   await fill('复盘模式', 'approval');
-  await evaluate(`${panel}.querySelector('select').focus()`);
-  await keyPress('Tab', 'Tab', 9);
-  assert.equal(await evaluate(`document.activeElement.matches('.ove-advanced summary')`), true);
+  await evaluate(`${panel}.querySelector('.ove-advanced summary').focus()`);
   await enter();
   await retry(() => evaluate(`${panel}.querySelector('.ove-advanced').open`), 'advanced settings opened by Enter');
   await keyPress(' ', 'Space', 32, ' ');
@@ -513,8 +565,21 @@ try {
   await fill('模型复盘超时（秒）', '45.5');
   await fill('复盘提供商 ID', 'fixture-provider');
   await fill('复盘模型 ID', 'fixture-model');
+  const advanced = `${panel}.querySelector('.ove-advanced')`;
+  await fill('会话达到多少轮后触发复盘', '0');
+  await evaluate(`${advanced}.open = false`);
+  await inPanel('保存设置');
+  assert.equal(await evaluate(`${advanced}.open`), true, 'reveal a hidden invalid field');
+  await fill('会话达到多少轮后触发复盘', '12');
+  const invalidPhrase = 'a'.repeat(61);
+  await fill('纠正短语（每行一个）', invalidPhrase);
+  await inPanel('保存设置');
+  await text('请检查设置值后重新保存。');
+  assert.equal(await evaluate(`${advanced}.querySelector('textarea').value`), invalidPhrase);
   await fill('纠正短语（每行一个）', 'before\nafter');
   await inPanel('保存设置');
+  await text('设置已保存。');
+  await toggle('manage-skills');
   await inPanel('运行治理');
   await text('技能检查已完成。');
   await fill('私有技能 URI', uri);
@@ -529,7 +594,7 @@ try {
     await enter();
   }
   const curatorCard = `([...${panel}.querySelectorAll('h2')].find(heading => heading.textContent === '技能治理').closest('section'))`;
-  const curatorHistory = `${curatorCard}.querySelector('[data-ove-curator-history]')`;
+  const curatorHistory = disclosure('curator-history');
   const managedRow = name => `([...${curatorCard}.querySelectorAll('li')].find(row => row.querySelector('strong')?.textContent === ${JSON.stringify(name)}))`;
   const currentSkill = managedRow(uri);
   const focusSkillButton = label => evaluate(`([...${currentSkill}.querySelectorAll('button')].find(button => button.textContent === ${JSON.stringify(label)})).focus()`);
@@ -579,11 +644,15 @@ try {
   await evaluate(`${curatorHistory}.querySelector('summary').click()`);
   assert.deepEqual(await evaluate(`[...${curatorHistory}.querySelectorAll('li .ove-status')].map(item => item.textContent)`), ['活跃', '已归档', '活跃', '活跃']);
   assert(await evaluate(`${curatorHistory}.innerText.includes('手动操作') && ${curatorHistory}.innerText.includes('加载后自动纳管')`));
-  await evaluate(`${curatorHistory}.querySelector('[data-ove-list="curator-history"] summary').click()`);
   assert(await evaluate(`${curatorHistory}.innerText.includes('会话中创建后纳管')`));
   assert.equal(await evaluate(`${curatorHistory}.querySelector('pre')`), null);
   assert.deepEqual(await evaluate(`[...${panel}.querySelectorAll('[data-ove-list="usage"] li strong')].map(item => item.textContent)`), ['frequent', 'recent', 'demo', 'rare']);
-  assert(await evaluate(`${panel}.querySelector('[data-ove-list="usage"] summary').textContent.includes('其余技能')`));
+  const usage = `${latestRows('usage')}.closest('details')`;
+  assert.equal(await visible(latestRows('usage')), 0);
+  await evaluate(`${usage}.querySelector('summary').click()`);
+  assert.equal(await visible(latestRows('usage')), 4);
+  await text('加载次数 · 2');
+  await text('最近使用');
   assert.equal(await evaluate(`${managed}.open`), true);
   await evaluate(`${managed}.querySelector('summary').click()`);
   assert.equal(await evaluate(`${managed}.open`), false);
@@ -594,22 +663,24 @@ try {
     maxTurns: 12, maxToolCalls: 15, maxFailures: 4, cooldownMs: 150000, maxDurationMs: 90_000, reviewTimeoutMs: 45_500,
     provider: 'fixture-provider', model: 'fixture-model', correctionWords: ['before', 'after'],
   });
-  await inPanel('清空运行历史');
-  await text('清空显示的运行历史？');
+  await inPanel('清空复盘记录');
+  await text('清空显示的复盘记录？');
   await inPanel('取消');
   assert.equal((await getHistory()).length, 5);
-  await inPanel('清空运行历史');
+  await inPanel('清空复盘记录');
   await inPanel('确认');
   await text('暂无复盘记录。');
   assert.deepEqual(await getHistory(), []);
   assert.equal(await visible(latestRows('proposals')), 3);
   await inPanel('清空提案');
+  await text('清空待处理提案、本地草稿和已处理提案历史？');
   await inPanel('确认');
-  await text('暂无提案。');
-  const versions = `${latestRows('versions')}.closest('details')`;
+  await text('暂无待处理提案或草稿。');
+  const versions = disclosure('versions');
   assert.equal(await evaluate(`${versions}.open`), false);
   await evaluate(`${versions}.querySelector('summary').click()`);
-  await text('已回滚');
+  assert.deepEqual(await evaluate(`[...${latestRows('versions')}.querySelectorAll('strong')].map(node => node.textContent)`).then(ids => ids.sort()),
+    ['fixture-old-write', 'fixture-p2']);
   const clearedSnapshot = (await (await fetch(origin + path, { headers: { Cookie: cookie } })).json()).data;
   assert.deepEqual(clearedSnapshot.proposals, []);
   assert.deepEqual(clearedSnapshot.preservedVersions.filter(item => item.actions.includes('verifyWrite')).map(item => item.id), ['fixture-old-write']);
@@ -624,8 +695,21 @@ try {
   assert.deepEqual(recoveredSnapshot.proposals, []);
   assert.equal(recoveredSnapshot.preservedVersions.find(item => item.id === 'fixture-old-write').status, 'applied');
   assert.deepEqual(await proposalControls(), []);
+  await toggle('versions');
+  for (const id of ['fixture-p2', 'fixture-old-write']) {
+    const row = `[...${latestRows('versions')}.querySelectorAll('li')].find(row => row.querySelector('strong')?.textContent === '${id}')`;
+    await press('回滚', row);
+    await inPanel('确认');
+    await retry(() => evaluate(`!${panel}.querySelector('header button').disabled`), 'saved version rollback refreshed');
+  }
+  assert.equal(await evaluate(`${panel}.querySelector('[data-ove-list=versions]')`), null);
+  assert.match(await evaluate(`${versions}.innerText`), /fixture-old-write · 已回滚/);
+  assert.match(await evaluate(`${versions}.querySelector('summary').innerText`), /已核验技能移除，搜索索引尚未确认。/);
+  assert.equal(await evaluate(`document.activeElement === ${versions}.querySelector('summary')`), true);
   await fill('会话 ID', 'fixture-batch');
   await inPanel('运行复盘');
+  await retry(() => evaluate(`!!${disclosure('pending-proposals')}`), 'new pending proposals loaded');
+  await toggle('pending-proposals');
   await text('batch-applied');
   const batchButton = '一键批准所有提案';
   await text(batchButton);
@@ -633,7 +717,7 @@ try {
     ['approve', 'batch-applied'], ['applyDraft', 'batch-conflict'], ['approve', 'batch-error'],
     ['applyDraft', 'batch-old-draft'], ['approve', 'batch-needs-check'],
   ];
-  assert.equal(await evaluate(`${proposalRow('batch-old-draft')}.getClientRects().length`), 0);
+  assert.equal(await evaluate(`${proposalRow('batch-old-draft')}.getClientRects().length > 0`), true);
   await cdp('Fetch.enable', { patterns: [{ urlPattern: origin + path + '*', requestStage: 'Request' }] });
   try {
     let [paused] = await Promise.all([nextEvent('Fetch.requestPaused'), inPanel(batchButton)]);
@@ -695,7 +779,19 @@ try {
   assert.equal(verified.proposals.find(item => item.id === 'batch-needs-check').status, 'applied');
   assert.equal(verified.proposals.find(item => item.id === 'batch-old-write').status, 'applying');
   assert.equal(verified.proposals.find(item => item.id === 'batch-error').status, 'pending');
-  assert.equal(verified.preservedVersions.find(item => item.id === 'batch-hidden-restore').status, 'rolled_back');
+  assert.deepEqual(verified.preservedVersions, []);
+  await evaluate(`${batchDetails}.querySelector('summary').click()`);
+  await text('已核验技能移除，搜索索引尚未确认。');
+  await fill('复盘模型 ID', 'fixture-conflict');
+  await inPanel('保存设置');
+  await text('设置已在别处修改。');
+  assert.equal(await evaluate(`[...${advanced}.querySelectorAll('input')].some(input => input.value === 'fixture-conflict')`), true);
+  await inPanel('载入最新设置');
+  assert.equal(await evaluate(`[...${advanced}.querySelectorAll('input')].some(input => input.value === 'fixture-conflict')`), false);
+  await fill('复盘模式', 'off');
+  await inPanel('保存设置');
+  await inPanel('前往复盘设置');
+  assert.equal(await evaluate(`document.activeElement === ${panel}.querySelector('select')`), true);
   assert.deepEqual(exceptions, []);
   console.log('Native React Settings exercised selective batch approval and live results, draft reasons and one-click apply, review, history, approval and rollback, thresholds, curator, usage, memory and both clear actions.');
 } catch (error) {

@@ -87,7 +87,9 @@ function requestDiagnostic(stage, error) {
 function publicRecord(record) {
   const { status, approvalDigest, proposal } = record;
   const diagnostic = unfinished.has(status) ? savedDiagnostic(record.history.at(-1)) : undefined;
-  return { status, approvalDigest, proposal, ...(diagnostic && { errorCode: diagnostic.errorCode, diagnostic }) };
+  const removalIndexUnconfirmed = status === 'rolled_back' && record.history.at(-2)?.status === 'index_unconfirmed';
+  return { status, approvalDigest, proposal, ...(diagnostic && { errorCode: diagnostic.errorCode, diagnostic }),
+    ...(removalIndexUnconfirmed && { indexConfirmed: false }) };
 }
 
 export function createApprovalService({ directory, managedUri, adapter, onVerificationDue, recoverOutstanding = () => false }) {

@@ -1,7 +1,10 @@
 # Changelog
 
-## Unreleased
+## 0.3.3
 
+- Match DSH settings styling and put the OpenViking connection and current session at the top. Show review mode above manual review, with advanced settings below.
+- Give pending proposals, review history, processed proposals, saved versions and governance history their own expandable lists. Keep the full history supplied by the dashboard accessible.
+- Show settings save errors beside the save button and retain unsaved changes. Show when a rollback succeeded but search indexing is still unconfirmed.
 - Mark managed private skills as stale after 15 days without use and automatically archive them after 30 days, down from 30 and 90 days respectively.
 
 ## 0.3.2

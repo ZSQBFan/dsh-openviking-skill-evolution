@@ -182,8 +182,9 @@ export async function createGovernance({ directory, owner, writer, resolveConnec
     schedule(Date.now());
     return () => { stopped = true; clearTimeout(timer); };
   }
-  function approvalResult({ status, reason, errorCode, diagnostic }) {
-    return { status, ...(reason && { reason }), ...(diagnostic && { errorCode, diagnostic }) };
+  function approvalResult({ status, reason, errorCode, diagnostic, indexConfirmed }) {
+    return { status, ...(reason && { reason }), ...(diagnostic && { errorCode, diagnostic }),
+      ...(indexConfirmed === false && { indexConfirmed }) };
   }
   async function submit(proposal, { revision, signal, isArchived } = {}) {
     if (!HEX.test(proposal?.proposalId) || !isSkillUri(proposal?.uri)) return { status: 'no_change' };

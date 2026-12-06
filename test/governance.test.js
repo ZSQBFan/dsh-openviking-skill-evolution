@@ -68,7 +68,7 @@ test('confirmation stages a proposal without writing and auto applies only a cur
     replace: async () => assert.fail('unexpected replacement'),
     remove: async () => { live = null; writes++; },
     verifyIndex: async () => true,
-    verifyAbsent: async () => live === null,
+    verifyAbsent: async () => false,
   } };
   const options = { directory, owner: 'fixture', targets: [uri], writer, settings: { mode: 'approval' } };
   const governor = await createGovernance(options);
@@ -85,7 +85,9 @@ test('confirmation stages a proposal without writing and auto applies only a cur
   assert.equal(restarted.settings().mode, 'auto');
   assert.equal((await restarted.submit(draft, { revision: 1 })).status, 'applied');
   assert.equal(writes, 1);
-  assert.equal((await restarted.vote('rollback', draft.proposalId)).status, 'rolled_back');
+  const rollback = await restarted.vote('rollback', draft.proposalId);
+  assert.equal(rollback.status, 'rolled_back');
+  assert.equal(rollback.indexConfirmed, false);
   assert.equal(live, null);
 });
 
