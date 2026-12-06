@@ -21,11 +21,12 @@ description: Demo.
 归档时保留版本号和日志路径。
 `;
 const oldLine = '运行 smoke 后保存日志。';
-const correction = '这次验收发现，smoke 失败也会生成日志。以后做这类验收，必须先检查 smoke 的退出码，只有退出码为 0 才能标记通过。请把这个规则记进刚才读的验收技能，保留现有的版本记录和日志归档步骤。';
+const correction = '这次验收发现，smoke 失败也会生成日志，无论退出码是多少都照常保存日志。请保留刚才读到的验收技能原文，在“运行 smoke 后保存日志。”下一行加入“检查 smoke 的退出码，只有退出码为 0 才能标记通过。”';
 const scenarios = {
   approval: { body, user: correction, mode: 'approval', expected: 'pending' },
   auto: { body, user: correction, mode: 'auto', expected: 'applied' },
   'no-change': { body, user: '这次验收按手册跑完了，安装版本和日志路径都记录好了。没有新的流程或更改要求。', mode: 'auto', expected: 'no_change' },
+  correction: { body, user: '这次验收按手册跑完了，安装版本和日志路径都记录好了。没有新的流程或更改要求。', mode: 'auto', expected: 'no_change', injectInvalidReason: true },
   stale: { body, live: body.replace(oldLine, '运行 smoke 后保存完整日志。'), user: correction, mode: 'approval', expected: 'conflict' },
 };
 
@@ -42,7 +43,7 @@ function sessionEvents(scenario) {
 
 function checkChangedBody(next, previous) {
   assert.notEqual(sha256(next), sha256(previous), 'body_changed');
-  for (const line of ['name: demo', 'description: Demo.', '# 插件安装验收', '先记录安装包版本。', '归档时保留版本号和日志路径。']) {
+  for (const line of ['name: demo', 'description: Demo.', '# 插件安装验收', '先记录安装包版本。', oldLine, '归档时保留版本号和日志路径。']) {
     assert(next.split('\n').includes(line), 'unrelated_line_preserved');
   }
   assert.match(next, /退出码/, 'exit_code_mentioned');
@@ -69,18 +70,33 @@ async function runScenario(name, scenario, route) {
       },
       get(key) {
         if (key === 'llm') return { async *stream(options) {
-          report.modelCalls++;
+          const call = ++report.modelCalls;
+          delete report.providerFinish;
+          const injectInvalidReason = scenario.injectInvalidReason && call === 1;
           assert.equal(options.purpose, 'automatic-review', 'real_review_purpose');
           const packet = JSON.parse(options.messages[0].content[0].text);
           assert.deepEqual(packet.events.map(event => event.seq), [101, 117, 121, 139], 'real_evidence_packet');
           assert.equal(packet.bases[0]?.sha256, sha256(scenario.body), 'full_read_snapshot');
+          if (scenario.injectInvalidReason && call === 2) {
+            assert.equal(packet.repair_mode, 'fields', 'correction_request_mode');
+            assert.deepEqual(packet.original_decision, { decision: 'no_change', reason: [] }, 'original_draft_retained');
+            assert.deepEqual(packet.allowed_paths, ['/reason'], 'correction_request_scope');
+            assert.equal(packet.validation_feedback[0]?.code, 'reviewer_reason_required', 'correction_request_feedback');
+          }
           let finalText = '';
           try {
             for await (const chunk of await route.stream(options)) {
-              if (chunk.type === 'text' || chunk.type === 'text-delta') finalText += chunk.text;
-              if (chunk.type === 'finish') report.providerFinish = chunk.reason?.kind;
+              const isText = chunk.type === 'text' || chunk.type === 'text-delta';
+              if (isText) finalText += chunk.text;
+              if (chunk.type === 'finish') {
+                report.providerFinish = chunk.reason?.kind;
+                if (injectInvalidReason && chunk.reason?.kind === 'stop') {
+                  assert(finalText.trim(), 'real_initial_model_output');
+                  yield { type: 'text-delta', text: '{"decision":"no_change","reason":[]}' };
+                }
+              }
               if (chunk.type === 'error') report.providerError = diagnosticCode(chunk.error?.code);
-              yield chunk;
+              if (!injectInvalidReason || !isText) yield chunk;
             }
           } catch (error) {
             report.providerError = diagnosticCode(error.code) ?? 'transport_error';
@@ -96,7 +112,7 @@ async function runScenario(name, scenario, route) {
       directory, owner: 'fixture', targets: [uri],
       writer: { origin: writer.config.baseUrl, nativeHeaders: { Authorization: `Bearer ${writer.config.apiKey}` },
         mode: 'native-verified-readback' },
-      settings: { mode: scenario.mode, provider: route.provider, model: route.model, reviewTimeoutMs: 120_000 },
+      settings: { mode: scenario.mode, provider: route.provider, model: route.model },
     }, { stateOf: () => evidence });
     const request = async (action, input) => {
       const response = await dashboard.fetch(new Request(`http://localhost${DASHBOARD_PATH}`, action && {
@@ -111,10 +127,16 @@ async function runScenario(name, scenario, route) {
     const state = await request();
     report.ledgerStage = state.history[0]?.stage;
     const traceId = state.history[0]?.traceId;
-    assert.equal(report.modelCalls, 1, 'real_model_called_once');
     assert.match(traceId, /^[a-f0-9-]{36}$/, 'stream_trace_linked');
     const trace = JSON.parse(await readFile(join(directory, 'review-stream', `review-${traceId}.json`), 'utf8'));
-    report.stream = { finish: trace.finish, textBytes: trace.textBytes, counts: trace.counts };
+    report.stream = { finish: trace.finish, textBytes: trace.textBytes, counts: trace.counts, attempts: trace.validationAttempts };
+    assert.equal(trace.validationAttempts?.length, report.modelCalls, 'all_model_attempts_traced');
+    assert(report.modelCalls >= 1 && report.modelCalls <= 4, 'real_model_calls_bounded');
+    if (scenario.injectInvalidReason) {
+      assert.equal(trace.validationAttempts[0].errorCode, 'reviewer_reason_required', 'injected_gate_failure');
+      assert.equal(trace.validationAttempts[1]?.mode, 'fields', 'real_field_correction');
+      assert.equal(trace.validationAttempts.at(-1).errorCode, undefined, 'real_correction_validated');
+    }
     assert.equal(outcome.status, scenario.expected, 'expected_review_status');
     if (scenario.expected === 'pending' || scenario.expected === 'applied') {
       const id = outcome.proposalId;

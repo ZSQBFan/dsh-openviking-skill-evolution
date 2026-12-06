@@ -155,7 +155,7 @@ test('a single JSON fence in the final text is accepted after reasoning deltas',
 
 test('automatic review accepts minimal and fenced verdicts with historical stream counts', async t => {
   for (const [reasoningCount, textCount, text] of [
-    [764, 39, 'PRIVATE_ANSWER\n```json\n' + verdict + '\n```'],
+    [764, 39, '```json\n' + verdict + '\n```'],
     [141, 27, '          no_change          '],
   ]) await t.test(`${reasoningCount} reasoning and ${textCount} text deltas`, async sub => {
     const chunks = [
@@ -174,6 +174,98 @@ test('automatic review accepts minimal and fenced verdicts with historical strea
     assert.equal(trace.textBytes, Buffer.byteLength(text));
     assert.equal(trace.finish, 'stop');
   });
+});
+
+test('an incomplete JSON answer can recover on the third correction without opening a second review', async t => {
+  const inputs = [];
+  let calls = 0;
+  const partial = '{"decision":"no_change';
+  const f = await fixture(t, () => [{ type: 'text-delta', text: ++calls === 4 ? verdict : partial }, mixed[2]], {
+    onRequest: input => inputs.push(input),
+  });
+  assert.deepEqual(await (await f.mount()).run(f.agent, 'automatic'), { status: 'no_change' });
+  assert.equal(calls, 4);
+  assert.deepEqual(inputs.slice(1).map(({ repair_mode, original_decision, validation_feedback }) => [repair_mode, original_decision,
+    validation_feedback[0].path, validation_feedback[0].code]), Array.from({ length: 3 }, () => ['regenerate', partial, '', 'reviewer_output_not_json']));
+  const trace = await readTrace(f.logDirectory);
+  assert.deepEqual(trace.validationAttempts.map(row => [row.attempt, row.errorCode, row.finish]),
+    [1, 2, 3, 4].map(attempt => [attempt, attempt === 4 ? undefined : 'reviewer_output_not_json', 'stop']));
+  const { runs } = JSON.parse(await readFile(join(f.directory, 'governance.json'), 'utf8'));
+  assert.equal(runs.length, 1);
+  assert.equal(runs[0].failureCount, undefined);
+});
+
+test('a correction keeps the draft intact, rejects edits outside the listed fields and accepts an equivalent whole result', async t => {
+  const draft = { decision: 'approve', reason: 'Preserve this valid field', evidence: [99], proposal: { action: 'patch', uri, baseSha256,
+    reason: 'Grounded change', replacement: { before: ['Old instruction.'], after: ['New instruction.'] } } };
+  const inputs = [];
+  const replies = [draft, { ...draft, evidence: [1], reason: 'Unrelated change' }, { ...draft, evidence: [1] }];
+  const f = await fixture(t, () => [{ type: 'text', text: JSON.stringify(replies.shift()) }, mixed[2]], {
+    evidence: [{ type: 'tool/result', seq: 0, uri, body: base, requestedUris: [uri] }], onRequest: input => inputs.push(input),
+  });
+  const result = await (await f.mount()).run(f.agent, 'manual');
+  assert.equal(result.status, 'shadow', JSON.stringify(result));
+  assert.deepEqual(inputs[1].original_decision, draft);
+  assert.deepEqual(inputs[1].allowed_paths, ['/evidence/0']);
+  assert.deepEqual(inputs[1].validation_feedback[0], { path: '/evidence/0', code: 'reviewer_evidence_uncommitted',
+    actual: '99', expected: 'A sequence number from events, and its exact type if kind is supplied.',
+    correction: 'Copy a relevant seq from events; do not invent a reference.' });
+  assert.deepEqual(inputs[2].original_decision, draft);
+  assert(inputs[2].validation_feedback.some(item => item.path === '/reason'));
+});
+
+test('independent schema violations share a single correction request', async t => {
+  const draft = { decision: 'approve', evidence: ['1'], proposal: { action: 'patch', uri, baseSha256,
+    replacement: { before: ['Old instruction.'], after: ['New instruction.'] } } };
+  const inputs = [];
+  const replies = [draft, { patches: [{ path: '/evidence/0', value: 1 }, { path: '/proposal/reason', value: 'Grounded change' }] }];
+  const f = await fixture(t, () => [{ type: 'text', text: JSON.stringify(replies.shift()) }, mixed[2]], {
+    evidence: [{ type: 'tool/result', seq: 0, uri, body: base, requestedUris: [uri] }], onRequest: input => inputs.push(input),
+  });
+  assert.equal((await (await f.mount()).run(f.agent, 'manual')).status, 'shadow');
+  assert.deepEqual(inputs[1].allowed_paths, ['/evidence/0', '/proposal/reason']);
+  assert.deepEqual(inputs[1].validation_feedback.map(issue => issue.code), ['reviewer_evidence_invalid', 'reviewer_operation_incomplete']);
+  assert.equal(inputs.length, 2);
+});
+
+test('newline-delimited replacement text can be split into separate lines in one correction', async t => {
+  const after = ['Old instruction.', 'New instruction.'];
+  const draft = { decision: 'approve', evidence: [1], proposal: { action: 'patch', uri, baseSha256,
+    reason: 'Grounded change', replacement: { before: [after[0]], after: [after.join('\n')] } } };
+  const inputs = [];
+  const replies = [draft, { patches: [{ path: '/proposal/replacement/after', value: after }] }];
+  const f = await fixture(t, () => [{ type: 'text', text: JSON.stringify(replies.shift()) }, mixed[2]], {
+    evidence: [{ type: 'tool/result', seq: 0, uri, body: base, requestedUris: [uri] }], onRequest: input => inputs.push(input),
+  });
+  assert.equal((await (await f.mount()).run(f.agent, 'manual')).status, 'shadow');
+  assert.deepEqual(inputs[1].allowed_paths, ['/proposal/replacement/after']);
+  assert.match(inputs[1].validation_feedback[0].correction, /split/i);
+  assert.match((await getShadow(f)).diff, /\+Old instruction\.\r\n\+New instruction\./);
+});
+
+test('extra fields are carried to the model for an explicit rewrite before local patches may be used', async t => {
+  const draft = { decision: 'no_change', explanation: 'PRIVATE_ANSWER' };
+  const inputs = [];
+  const replies = [draft, { decision: 'no_change', reason: [] }, { patches: [{ path: '/reason', value: draft.explanation }] }];
+  const f = await fixture(t, () => [{ type: 'text', text: JSON.stringify(replies.shift()) }, mixed[2]], { onRequest: input => inputs.push(input) });
+  assert.deepEqual(await (await f.mount()).run(f.agent, 'automatic'), { status: 'no_change' });
+  assert.equal(inputs[1].repair_mode, 'rewrite');
+  assert.deepEqual(inputs[1].original_decision, draft);
+  assert.equal(inputs[1].validation_feedback[0].path, '/explanation');
+  assert.match(inputs[1].validation_feedback[0].correction, /map/i);
+  assert.equal(inputs[2].repair_mode, 'fields');
+  assert.deepEqual(inputs[2].allowed_paths, ['/reason']);
+  await readTrace(f.logDirectory);
+});
+
+test('a stream failure during correction stays a transport failure without further validation calls', async t => {
+  let calls = 0;
+  const f = await fixture(t, () => ++calls === 1 ? [{ type: 'text-delta', text: '{' }, mixed[2]] :
+    [{ type: 'finish', reason: { kind: 'error', failure: { code: 'RATE_LIMITED' } } }]);
+  assert.deepEqual(await (await f.mount()).run(f.agent, 'manual'), {
+    status: 'failed', reason: 'RATE_LIMITED', errorCode: 'RATE_LIMITED', stage: 'stream',
+  });
+  assert.equal(calls, 2);
 });
 
 test('invalid output logs a stable error code and bounds the event sample', async t => {
@@ -223,7 +315,9 @@ const answer = proposal => [{ type: 'text-delta', text: JSON.stringify({ decisio
   evidence: [{ seq: 1, kind: 'user/message' }], proposal }) }, { type: 'finish', reason: { kind: 'stop' } }];
 
 test('catalog coverage routes default-on review through no-change, patch, create and hold', async t => {
-  for (const relation of ['complete', 'variant', 'distinct', 'uncertain']) await t.test(relation, async sub => {
+  for (const name of ['complete', 'variant', 'distinct', 'uncertain', 'corrected quote']) await t.test(name, async sub => {
+    const repairQuote = name === 'corrected quote';
+    const relation = repairQuote ? 'complete' : name;
     const { extractWorkflowEvidence } = await import('../src/workflow-evidence.js');
     const events = [
       { type: 'user/message', seq: 1, data: { text: 'verify plugin installation report' } },
@@ -251,10 +345,17 @@ test('catalog coverage routes default-on review through no-change, patch, create
     const reply = { decision: relation === 'complete' ? 'no_change' : 'approve', reason: 'Grounded change',
       evidence: [{ seq: 1, kind: 'user/message' }], ...(relation !== 'complete' && { proposal }),
       coverage: [{ uri, relation, quote: relation === 'uncertain' ? '' : 'Existing verification step.' }] };
-    const f = await fixture(sub, [{ type: 'text-delta', text: JSON.stringify(reply) }], { events, writer, settings: { mode: 'auto' },
+    let calls = 0;
+    if (repairQuote) reply.coverage[0].quote = 'Invented quote.';
+    const f = await fixture(sub, () => [{ type: 'text-delta', text: JSON.stringify(++calls === 1 || !repairQuote ? reply :
+      { patches: [{ path: '/coverage/0/quote', value: 'Existing verification step.' }] }) }], { events, writer, settings: { mode: 'auto' },
       onRequest: value => {
         assert.equal(value.workflow.catalogSize, 1);
         assert.equal(value.bases[0].support[0].excerpt, 'Existing verification step.\n');
+        if (value.repair_mode) {
+          assert.deepEqual(value.allowed_paths, ['/coverage/0/quote']);
+          assert.equal(value.validation_feedback[0].actual, '"Invented quote."');
+        }
       } });
     const state = await createGovernance({ directory: f.directory, owner: 'fixture', writer,
       settings: { provider: 'fixture-provider', model: 'fixture-model' } });
@@ -401,7 +502,7 @@ test('short approval evidence must still identify an actual learning event', asy
     ['stale baseline', [1], { baseSha256: '0'.repeat(64) }, 'reviewer_stale_base'],
   ]) await t.test(label, async sub => {
     const text = JSON.stringify({ decision: 'approve', evidence, proposal: { ...proposal, ...proposalOverride } });
-    const f = await fixture(sub, [{ type: 'text-delta', text: `Result:\n\n\`\`\`json\n${text}\n\`\`\`` }], {
+    const f = await fixture(sub, [{ type: 'text-delta', text: `\`\`\`json\n${text}\n\`\`\`` }], {
       events, evidence: [{ type: 'tool/result', seq: 0, uri, body: base, requestedUris: [uri] }],
     });
     const outcome = await (await f.mount()).run(f.agent, 'automatic');
@@ -455,7 +556,7 @@ test('manual review builds a canonical create diff from Markdown and a descripti
 
 test('failed validation throttles manual and automatic retries across restart without consuming evidence', async t => {
   let attempt = 0;
-  const f = await fixture(t, () => ++attempt === 1
+  const f = await fixture(t, () => ++attempt <= 4
     ? answer({ action: 'create', uri, reason: 'Reproduce', diff: 'old operation' }) : mixed, { settings: { cooldownMs: 0 } });
   const first = await f.mount();
   assert.deepEqual(await first.run(f.agent, 'automatic'), { status: 'failed', reason: 'reviewer_operation_extra_field', errorCode: 'reviewer_operation_extra_field', stage: 'validate' });
@@ -463,7 +564,7 @@ test('failed validation throttles manual and automatic retries across restart wi
   const remounted = await f.mount();
   assert.equal((await remounted.run(f.agent, 'manual')).status, 'cooldown');
   assert.equal((await remounted.run(f.agent, 'automatic')).status, 'cooldown');
-  assert.equal(attempt, 1);
+  assert.equal(attempt, 4);
   const path = join(f.directory, 'governance.json');
   const stored = JSON.parse(await readFile(path, 'utf8'));
   assert.equal(stored.runs.length, 1);

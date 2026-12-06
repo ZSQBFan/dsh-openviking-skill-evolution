@@ -1,8 +1,9 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { skillManageTool } from './skill-tool.js';
-import { automaticReviewProjection, buildEvidencePacket, createDshReviewAdapter, parseReviewerOutput, projectReviewPolicy, reviewerOperationToProposal } from './automatic-review.js';
+import { automaticReviewProjection, buildEvidencePacket, createDshReviewAdapter, decodeReviewerOutput, projectReviewPolicy, reviewerOperationToProposal, validateReviewerOutput } from './automatic-review.js';
 import { createCurator } from './curator.js';
-import { normalizeOvRequest, reviewDiagnosticDetail, reviewDiagnosticError, reviewStreamErrorCode } from './review-errors.js';
+import { normalizeOvRequest, reviewDiagnosticDetail, reviewStreamErrorCode } from './review-errors.js';
+import { applyReviewCorrection, MAX_REVIEW_CORRECTIONS, reviewAttemptSummary, reviewCorrection, reviewIssue, reviewPath, reviewValidationError } from './review-correction.js';
 import { createReviewStreamLog, createReviewStreamTrace } from './review-stream-log.js';
 import { applicableAttempt, canAutomaticallyRetry, consumesReviewEvidence, isFailureOutcome, matchingFailureTimes, MAX_AUTOMATIC_RETRIES, retryReviewDecision } from './review-retry.js';
 import { mountDashboard } from './dashboard.js';
@@ -13,7 +14,7 @@ import { memoryConnectionStatus, memoryLinkProjection, memoryLinkStatus } from '
 import { applyCreateDiff, applySkillDiff, buildCreateDiff, buildReplacementDiff, listReviewCandidates, review } from './review.js';
 import { extractWorkflowEvidence, groupWorkflowEvidence, workflowOrigin } from './workflow-evidence.js';
 import { createOpenVikingAdapter } from './ov-adapter.js';
-import { resolveWorkflowCoverage } from './workflow-routing.js';
+import { resolveWorkflowCoverage, validateWorkflowCoverage } from './workflow-routing.js';
 
 const digest = value => createHash('sha256').update(value).digest('hex');
 const sessionKey = session => String(session.id);
@@ -100,50 +101,80 @@ function workflowBases(candidates) {
   });
 }
 
-function compileReviewOperation(operation, state) {
-  if (!operation || !isSkillUri(operation.uri)) return operation;
-  if (operation.action === 'create' && (Object.hasOwn(operation, 'body') || Object.hasOwn(operation, 'description'))) {
-    if (Object.hasOwn(operation, 'diff')) throw Error('reviewer_operation_invalid');
-    return { ...operation, diff: buildCreateDiff(operation.uri, operation) };
-  }
-  if (operation.action === 'patch' && Object.hasOwn(operation, 'replacement')) {
-    if (Object.hasOwn(operation, 'diff')) throw Error('reviewer_operation_invalid');
-    const base = latestRead(state, operation.uri);
-    if (base?.uri !== operation.uri || digest(base.body) !== operation.baseSha256) throw Error('reviewer_stale_base');
-    return { ...operation, diff: buildReplacementDiff(base.body, operation.uri, operation.replacement) };
-  }
-  return operation;
+function staleBase(operation, base) {
+  const uriMatches = base?.uri === operation.uri;
+  return reviewValidationError('reviewer_stale_base', [reviewIssue(uriMatches ? '/proposal/baseSha256' : '/proposal',
+    uriMatches ? operation.baseSha256 : { uri: operation.uri, baseSha256: operation.baseSha256 },
+    uriMatches ? `The observed SHA-256 ${digest(base.body)} for this URI.` : 'A proposal targeting an observed base.',
+    uriMatches ? 'Copy sha256 from the listed base for this URI.' : 'Select a listed base and update its uri, baseSha256, and replacement together.')]);
 }
 
-function validateProposal(proposal, state, belongs) {
-  if (!isSkillUri(proposal.uri) || (proposal.diff?.length ?? 0) > 24000 || proposal.reason.length > 1000) throw Error('reviewer_proposal_invalid');
+function compileReviewOperation(operation, state) {
+  if (!isSkillUri(operation.uri)) throw reviewValidationError('reviewer_proposal_invalid', [reviewIssue('/proposal/uri', operation.uri,
+    'A canonical OpenViking skill URI ending in /SKILL.md.', 'Copy the exact URI for a listed base, or use the canonical private URI for a create.')]);
+  if (operation.action === 'create') return { ...operation, diff: buildCreateDiff(operation.uri, operation) };
+  if (!Object.hasOwn(operation, 'replacement')) return operation;
+  const base = latestRead(state, operation.uri);
+  if (base?.uri !== operation.uri || digest(base.body) !== operation.baseSha256) throw staleBase(operation, base);
+  try {
+    return { ...operation, diff: buildReplacementDiff(base.body, operation.uri, operation.replacement) };
+  } catch (error) {
+    if (error.message !== 'reviewer_replacement_not_unique') throw error;
+    const detail = reviewDiagnosticDetail(error);
+    throw reviewValidationError(error.message, [reviewIssue('/proposal/replacement/before', operation.replacement.before,
+      `Exactly one match in the base body (found ${detail.matchCount}).`,
+      'Copy consecutive complete lines verbatim from bodyExcerpt. Include adjacent lines to identify one occurrence if needed.')], { detail });
+  }
+}
+
+function validateProposal(proposal, raw, state, belongs) {
+  if ((proposal.diff?.length ?? 0) > 24000) {
+    const key = proposal.action === 'create' ? 'body' : 'replacement';
+    throw reviewValidationError('reviewer_proposal_invalid', [reviewIssue(reviewPath('proposal', key), raw[key],
+      'A change that compiles into a diff of at most 24000 characters.', 'Use a smaller supported change.')]);
+  }
   if (proposal.action === 'create') {
-    if (!belongs(proposal.uri)) throw Error('reviewer_create_scope');
+    if (!belongs(proposal.uri)) throw reviewValidationError('reviewer_create_scope', [reviewIssue('/proposal/uri', proposal.uri,
+      'A canonical private skill URI in the supplied owner scope.', 'Use the supplied owner in the URI and target a managed skill.')]);
     applyCreateDiff(proposal.diff, proposal.uri);
     return proposal;
   }
   const latest = latestRead(state, proposal.uri);
-  if (latest?.uri !== proposal.uri || digest(latest.body) !== proposal.baseSha256) throw Error('reviewer_stale_base');
-  if (proposal.diff) applySkillDiff(latest.body, proposal.diff, proposal.uri);
+  if (latest?.uri !== proposal.uri || digest(latest.body) !== proposal.baseSha256) throw staleBase(proposal, latest);
+  if (proposal.diff) {
+    try { applySkillDiff(latest.body, proposal.diff, proposal.uri); }
+    catch (error) {
+      if (!['invalid_skill_diff', 'skill_diff_base_mismatch'].includes(error.message)) throw error;
+      throw reviewValidationError(error.message, [reviewIssue('/proposal/replacement', raw.replacement,
+        'An exact line replacement that changes the base body and preserves frontmatter.',
+        'Use unchanged base lines for before and supply a supported change in after.')]);
+    }
+  }
   return proposal;
 }
 
-function bindProposal(parsed, packet, state, sessionId, belongs, checkpoint) {
+function bindProposal(parsed, raw, packet, state, sessionId, belongs, checkpoint) {
   if (parsed.decision !== 'approve') return null;
   checkpoint('bind_evidence');
   const seen = new Map(packet.map(event => [event.seq, event.type]));
-  const mismatches = parsed.evidence.filter(({ seq, kind }) => !seen.has(seq) || (kind !== undefined && seen.get(seq) !== kind));
-  if (mismatches.length) throw reviewDiagnosticError('reviewer_evidence_uncommitted', {
-    references: mismatches.map(({ seq }) => ({ seq, issue: seen.has(seq) ? 'kind_mismatch' : 'not_in_packet' })),
-  });
+  const mismatches = parsed.evidence.flatMap(({ seq, kind }, index) => !seen.has(seq) || (kind !== undefined && seen.get(seq) !== kind)
+    ? [{ seq, index, issue: seen.has(seq) ? 'kind_mismatch' : 'not_in_packet' }] : []);
+  if (mismatches.length) throw reviewValidationError('reviewer_evidence_uncommitted', mismatches.map(({ seq, index, issue }) =>
+    issue === 'kind_mismatch' ? reviewIssue(reviewPath('evidence', index, 'kind'), raw.evidence[index].kind,
+      `The type ${JSON.stringify(seen.get(seq))} for seq ${seq}.`, 'Copy the exact type from the referenced event.') :
+      reviewIssue(reviewPath('evidence', index), raw.evidence[index], 'A sequence number from events, and its exact type if kind is supplied.',
+        'Copy a relevant seq from events; do not invent a reference.')),
+  { detail: { references: mismatches.map(({ seq, issue }) => ({ seq, issue })) } });
   const sequences = parsed.evidence.map(item => item.seq);
-  if (!sequences.some(seq => ['user/message', 'tool/result'].includes(seen.get(seq)))) throw Error('reviewer_learning_evidence_required');
+  if (!sequences.some(seq => ['user/message', 'tool/result'].includes(seen.get(seq)))) throw reviewValidationError('reviewer_learning_evidence_required',
+    [reviewIssue('/evidence', raw.evidence, 'At least one reference to a user/message or tool/result supporting the proposal.',
+      'Cite a relevant user message or tool result from events.')]);
   checkpoint('compile_proposal');
   const operation = compileReviewOperation(parsed.proposal, state);
   checkpoint('convert_proposal');
   const proposal = reviewerOperationToProposal(operation, { evidence: { sessionId, sequences } });
   checkpoint('validate_proposal');
-  return validateProposal(proposal, state, belongs);
+  return validateProposal(proposal, raw.proposal, state, belongs);
 }
 
 export async function mountEvolution(ctx, options, evidence) {
@@ -254,7 +285,9 @@ export async function mountEvolution(ctx, options, evidence) {
     let outcome;
     let provider;
     let model;
-    const trace = createReviewStreamTrace({ captureReplay: options.captureReviewReplay === true });
+    const newTrace = () => createReviewStreamTrace({ captureReplay: options.captureReviewReplay === true });
+    let trace = newTrace();
+    const validationAttempts = [];
     const traceId = randomUUID();
     const checkpoints = [];
     const checkpoint = step => checkpoints.push({ step, elapsedMs: Date.now() - started });
@@ -328,20 +361,50 @@ export async function mountEvolution(ctx, options, evidence) {
             seq, sha256, excerptBytes: Buffer.byteLength(bodyExcerpt), truncated,
             supportCount: support?.length, supportIncomplete,
           })), catalog: Boolean(catalog) };
-        stage = 'stream';
-        checkpoint('stream');
         const reviewer = createDshReviewAdapter({ llm, provider, model, sessionId });
-        const output = await reviewer({ packet, bases, owner, workflow: workflowContext, signal, onChunk: trace.onChunk, onRequest: trace.onRequest });
-        trace.onOutput(output);
-        signal.throwIfAborted();
-        stage = 'validate';
-        checkpoint('parse_output');
-        const parsed = parseReviewerOutput(output, { catalog: Boolean(catalog) });
-        modelDecision = parsed.decision;
-        proposal = bindProposal(parsed, packet, reviewState, sessionId, uri => governance.belongs(uri, active), checkpoint);
+        let correction;
+        let draft;
+        let parsed;
+        for (let attempt = 1; attempt <= MAX_REVIEW_CORRECTIONS + 1; attempt++) {
+          if (attempt > 1) trace = newTrace();
+          stage = 'stream';
+          checkpoint('stream');
+          let output;
+          let completed = false;
+          modelDecision = undefined;
+          try {
+            output = await reviewer({ packet, bases, owner, workflow: workflowContext, correction, signal,
+              onChunk: trace.onChunk, onRequest: trace.onRequest, onPartial: partial => { output = partial; } });
+            trace.onOutput(output);
+            signal.throwIfAborted();
+            completed = true;
+            stage = 'validate';
+            checkpoint('parse_output');
+            const decoded = decodeReviewerOutput(output);
+            draft = correction?.repair_mode === 'fields' ? applyReviewCorrection(draft, decoded, correction.allowed_paths) : decoded;
+            parsed = validateReviewerOutput(draft, { catalog: Boolean(catalog) });
+            modelDecision = parsed.decision;
+            const candidate = bindProposal(parsed, draft, packet, reviewState, sessionId, uri => governance.belongs(uri, active), checkpoint);
+            if (catalog) {
+              checkpoint('check_coverage');
+              validateWorkflowCoverage(bases, parsed.coverage);
+            }
+            proposal = candidate;
+            validationAttempts.push(reviewAttemptSummary(trace, attempt, correction));
+            break;
+          } catch (error) {
+            const next = signal.aborted ? undefined : reviewCorrection(error, draft, output, correction);
+            if (next && !completed) {
+              stage = 'validate';
+              trace.onOutput(output);
+            }
+            validationAttempts.push(reviewAttemptSummary(trace, attempt, correction, error, signal));
+            if (!next || attempt > MAX_REVIEW_CORRECTIONS) throw error;
+            correction = next;
+          }
+        }
         if (catalog) {
-          checkpoint('check_coverage');
-          outcome = resolveWorkflowCoverage(bases, parsed.coverage, proposal, owner);
+          outcome = resolveWorkflowCoverage(parsed.coverage, proposal, owner);
           if (outcome) return outcome;
           if (active.current?.() === false) {
             outcome = { status: 'needs_review', reason: 'workflow_catalog_unverified' };
@@ -381,6 +444,7 @@ export async function mountEvolution(ctx, options, evidence) {
               ovRequest: outcome.ovRequest ?? outcome.diagnostic?.ovRequest, diagnosticStage: outcome.diagnostic?.stage,
               provider, model, settingsRevision: config.revision, mode: config.mode, failureCount: row.failureCount,
               evidenceBytes, packet: packetSummary, checkpoints, modelDecision, detail: diagnosticDetail,
+              ...(validationAttempts.length > 0 && { validationAttempts }),
               proposalId: outcome.proposalId ?? proposal?.proposalId, proposalAction: proposal?.action,
               ...trace.snapshot(isFailureOutcome(row) || ['write_unconfirmed', 'conflict', 'index_unconfirmed'].includes(row.status)),
             }).catch(logWarning);

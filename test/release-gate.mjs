@@ -34,7 +34,7 @@ export function seedReview(append, body, replacement) {
 }
 
 export async function* reviewer(messages, observed) {
-  const { events, bases, owner } = JSON.parse(messages.at(-1).content[0].text);
+  const { events, bases, owner } = JSON.parse(messages[0].content[0].text);
   assert.equal(owner, 'fixture');
   assert.equal(bases.length, 1);
   const [base] = bases;

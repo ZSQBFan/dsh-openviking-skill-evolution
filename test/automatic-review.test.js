@@ -40,11 +40,12 @@ test('reviewer output is strict and evidence must be committed', () => {
   assert.deepEqual(JSON.parse(JSON.stringify(buildEvidencePacket(secretState))), [{ seq: 2, type: 'tool/call', text: 'password: [redacted]', tool: 'fixture' }]);
 });
 
-test('one explicit JSON fence tolerates surrounding prose, while ambiguous output stays invalid', () => {
+test('SA1 fence decoder accepts a single standalone JSON fence and rejects surrounding prose', () => {
   const verdict = { decision: 'no_change', reason: 'No change', evidence: [{ seq: 101, kind: 'user/message' }] };
   const fenced = '```json\n' + JSON.stringify(verdict) + '\n```';
-  assert.deepEqual(parseReviewerOutput(`Here is the verdict:\n\n${fenced}\n\nNo edits were needed.`), verdict);
-  for (const value of [`${fenced}\n${fenced}`, `${fenced}\n${JSON.stringify(verdict)}`,
+  assert.deepEqual(parseReviewerOutput(` \r\n${fenced.replace('json', 'JSON').replaceAll('\n', '\r\n')}\n `), verdict);
+  assert.deepEqual(parseReviewerOutput(fenced.replace('```json', '```')), verdict);
+  for (const value of [`Here is the verdict:\n${fenced}`, `${fenced}\nNo edits needed.`, `${fenced}\n${fenced}`, `${fenced}\n${JSON.stringify(verdict)}`,
     `Example: ${JSON.stringify(verdict)}\n${fenced}`, fenced.replace('\n```', ' {}\n```'),
     fenced.replace('```json', '```python'), `${fenced}\n~~~json\nignored\n~~~`]) {
     assert.throws(() => parseReviewerOutput(value), /reviewer_output_not_json/);

@@ -1,19 +1,41 @@
 import { compareWorkflowEvidence, WORKFLOW_DEFAULTS } from './workflow-evidence.js';
+import { isReviewObject, reviewIssue, reviewPath, reviewValidationError } from './review-correction.js';
 
-export function resolveWorkflowCoverage(catalog, coverage, proposal, owner) {
-  const hold = reason => ({ status: 'needs_review', reason });
-  if (!Array.isArray(coverage) || coverage.length !== catalog.length) return hold('workflow_candidate_coverage_unresolved');
-  for (let index = 0; index < catalog.length; index++) {
-    const base = catalog[index];
-    const match = coverage[index];
-    if (!match || Object.keys(match).length !== 3 || match.uri !== base.uri ||
-        !['complete', 'variant', 'distinct', 'uncertain'].includes(match.relation) || typeof match.quote !== 'string' ||
-        match.quote.length > 500 || (match.relation !== 'uncertain' && (!match.quote.trim() ||
-          ![base.bodyExcerpt, ...(base.support ?? []).map(file => file.excerpt)].some(text => text.includes(match.quote)))) ||
-        (match.relation === 'distinct' && (base.truncated || base.supportIncomplete))) {
-      return hold('workflow_candidate_coverage_unresolved');
-    }
+export function validateWorkflowCoverage(catalog, coverage) {
+  if (!Array.isArray(coverage) || coverage.length !== catalog.length) {
+    throw reviewValidationError('reviewer_coverage_invalid', [reviewIssue('/coverage', coverage,
+      `One coverage entry for each of the ${catalog.length} catalog bases, in their listed order.`, 'Supply the coverage array for the entire catalog.')]);
   }
+  const issues = [];
+  const extraFields = [];
+  for (const [index, base] of catalog.entries()) {
+    const entry = coverage[index];
+    const path = reviewPath('coverage', index);
+    if (!isReviewObject(entry)) {
+      issues.push(reviewIssue(path, entry, 'An object with uri, relation, and quote.', 'Supply the coverage entry for this base.'));
+      continue;
+    }
+    for (const key of Object.keys(entry).filter(key => !['uri', 'relation', 'quote'].includes(key))) {
+      extraFields.push(reviewIssue(reviewPath('coverage', index, key), entry[key], 'Only uri, relation, and quote in a coverage entry.',
+        'Map supported information to an allowed field where it fits, then remove the extra field.'));
+    }
+    if (entry.uri !== base.uri) issues.push(reviewIssue(`${path}/uri`, entry.uri, base.uri, 'Copy the URI of the base at this position.'));
+    if (!['complete', 'variant', 'distinct', 'uncertain'].includes(entry.relation) ||
+        (entry.relation === 'distinct' && (base.truncated || base.supportIncomplete))) {
+      issues.push(reviewIssue(`${path}/relation`, entry.relation, 'A supported complete, variant, distinct, or uncertain relation.',
+        'Select uncertain when the excerpts are insufficient. Distinct requires complete excerpts.'));
+    }
+    const validQuote = typeof entry.quote === 'string' && entry.quote.length <= 500 && (entry.relation === 'uncertain' ||
+      (entry.quote.trim() && [base.bodyExcerpt, ...(base.support ?? []).map(file => file.excerpt)].some(text => text.includes(entry.quote))));
+    if (!validQuote) issues.push(reviewIssue(`${path}/quote`, entry.quote, 'An exact excerpt of at most 500 characters. Empty is allowed for uncertain.',
+      'Copy an exact excerpt from the listed base or a supplied support file.'));
+  }
+  if (extraFields.length || issues.length) throw reviewValidationError('reviewer_coverage_invalid', [...extraFields, ...issues],
+    { mode: extraFields.length ? 'rewrite' : 'fields' });
+}
+
+export function resolveWorkflowCoverage(coverage, proposal, owner) {
+  const hold = reason => ({ status: 'needs_review', reason });
   for (const match of coverage) {
     if (match.relation === 'uncertain') return hold('workflow_candidate_coverage_unresolved');
     if (match.relation === 'complete') return { status: 'no_change', reason: 'workflow_covered', uri: match.uri };

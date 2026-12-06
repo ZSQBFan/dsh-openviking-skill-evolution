@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Give the reviewer up to three correction attempts after an invalid response, independently of transport retries. Each correction identifies the affected fields, their actual and expected values, and how to fix them.
+- Accept targeted field patches and complete corrected decisions that preserve fields outside the allowed repair scope. Record each attempt’s outcome in review diagnostics.
+- Accept a single standalone Markdown JSON fence, matching the SA1 decoder used for Claude responses.
+
 ## 0.3.3
 
 - Match DSH settings styling and put the OpenViking connection and current session at the top. Show review mode above manual review, with advanced settings below.

@@ -1,7 +1,7 @@
 // Only this registry's codes may leave an exception boundary. Literal messages
 // stay in their originating modules for compatibility with existing callers.
 const REVIEW_CODES = new Set([
-  'reviewer_stream_failed', 'reviewer_output_not_json', 'reviewer_output_not_object',
+  'reviewer_correction_invalid', 'reviewer_coverage_invalid', 'reviewer_stream_failed', 'reviewer_output_not_json', 'reviewer_output_not_object',
   'reviewer_output_extra_field', 'reviewer_output_too_large', 'reviewer_output_truncated', 'reviewer_decision_invalid', 'reviewer_reason_required',
   'reviewer_evidence_required', 'reviewer_evidence_invalid', 'reviewer_proposal_invalid',
   'reviewer_proposal_required', 'reviewer_proposal_unexpected',
