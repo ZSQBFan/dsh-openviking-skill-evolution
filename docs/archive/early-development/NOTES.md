@@ -50,7 +50,7 @@
 - 修复 M1 两个写入前置问题。后续批读包含目标时，旧单读基线失效。单行 diff 保留 CRLF 和末行无换行语义，两种补丁均以真实 `git apply --unidiff-zero` 验证。投影版本升至 2，已有 v1 缓存的升级重放仍待验证。
 - 默认仍为影子模式。启用 `approval` 后只纳管一个明确指定的私有 canonical URI。使用 `/skill-refine <URI>` 取得 `proposalId` 与 `approvalDigest`。在原会话用 `/skill-approve <ID> <digest>`、`/skill-reject <ID> <digest>` 或 `/skill-rollback <ID> <digest>` 操作。审批摘要绑定已展示提案和整包变更前后摘要。账本持久化状态和恢复快照，写前重读并比较正文、来源与附件。遇到请求结果不确定时，重复命令只做回读确认。
 - `npm test` 通过 22 项，覆盖未知基线、预览后改动正文或附件、错误会话或摘要、拒批、重复审批、超时后读回、索引未确认和回滚冲突。`python3 test/host-smoke.py` 在 DSH Desktop `0.2.2-rc.3` 临时 profile 验证命令注册、预览零写入、审批去重、回滚和卸载，写端使用进程内夹具。`git diff --check` 与 `npm pack --dry-run --ignore-scripts` 通过。
-- [原生接口探针](<docs/m2-api-probe.md>) 使用 OpenViking `0.5.5` 与临时账户、存储及回环推理。附加 `--approval-probe test/approval-real.mjs` 的完整运行退出码为 0。通过真实 HTTP 整包审批和恢复，分别回读正文 SHA-256 `f52b2605587c1076230afb9d3c586ebe8248e8017ce3313a540899cecaabe411` 与 `dac5696f5f03b1017f6750c3751a77d1646bb681b4d3e1a491ab90d954f0936d`。逐字节核对 `assets/blob.bin`、`refs/steps.txt` 及来源元数据，并确认按私有 canonical URI 可检索。原生接口探针另验证描述变化可反映到索引和私有写入保持同名共享包不变。
+- [原生接口探针](<../../m2-api-probe.md>) 使用 OpenViking `0.5.5` 与临时账户、存储及回环推理。附加 `--approval-probe test/approval-real.mjs` 的完整运行退出码为 0。通过真实 HTTP 整包审批和恢复，分别回读正文 SHA-256 `f52b2605587c1076230afb9d3c586ebe8248e8017ce3313a540899cecaabe411` 与 `dac5696f5f03b1017f6750c3751a77d1646bb681b4d3e1a491ab90d954f0936d`。逐字节核对 `assets/blob.bin`、`refs/steps.txt` 及来源元数据，并确认按私有 canonical URI 可检索。原生接口探针另验证描述变化可反映到索引和私有写入保持同名共享包不变。
 - OpenViking `0.5.5` 接受陈旧 `If-Match`，客户端超时后也曾观察到写入完成。当前真实写端限定于显式配置的回环单写者实例，单写者由运行环境保证。当前确认范围为普通技能包内容、附件、来源元数据和索引可检索性。跨端并发、部署实例写入、独立隐私配置和 ACL 恢复尚未验证。
 
 ## 后续验收
@@ -98,7 +98,7 @@
 - `node test/dashboard-smoke.mjs` 使用实际 DSH 客户端和隔离 Chrome，覆盖登录态、跨来源限制、设置回读、即时复盘、审批和回滚入口、统计、巡检及记忆状态，界面数据由夹具提供。OpenViking Memory 0.5.31 的隔离原生插件实测见 `docs/memory-link.md`。
 - v0.2.0 包已在两个 DSH 进程内验收安装、启用、重启、去重、停用和卸载。使用 `npm run test:release:dsh -- dist`。固定产物 `dist/dsh-openviking-skill-evolution-0.2.0.tgz`，38,546 字节，SHA-256 `b5ef3ed1ffab55dda54798ad182a26f81c2c305e009fed33206e2ad8816535ac`。
 - v0.2.1 增加多段正文修订，完整核对 hunk 行号、上下文和 YAML 元数据。`npm test` 42/42 通过。两进程装卸实测产物 `dist/dsh-openviking-skill-evolution-0.2.1.tgz`，39,048 字节，SHA-256 `e223b21502b461b49843144c52d0a0b86d66e34af820aaf68b63e34453212b86`。
-- 未验证项及依赖见 `docs/hermes-parity.md`。原生 OpenViking 0.5.5 接受过已过时 `If-Match`，共享或多写者自动更新需要服务端 CAS 或统一写入口。长期记忆沿用原生插件。隔离 OpenViking 0.5.5 已验证原生提交、归档和异步提炼。两个新建工作区会话验证偏好命中与 profile 事实回读，一个新建非工作区会话核对偏好原文标记。账号启用 `agent_evolution` 后，用确定性推理夹具完成 case → trajectory → Experience，原生任务 `9b66a0a4-eb0e-461e-8bcc-8fca7e4fdd20` 完成。Experience 精确读取返回 200，两个新建工作区会话均命中该 Experience，归属为用户级 `self`。增加严格断言与索引可见性轮询后，复跑任务 `2e9d39e1-ab59-4c52-bc25-9b3efa97ebad` 退出码为 0。复现见 [原生记忆探针](docs/memory-server-probe.md)。Curator 当前范围为本 DSH profile 的直接读取，跨设备治理需要统一的 OpenViking 停用语义。
+- 未验证项及依赖见 [Hermes 技能自治理对照](hermes-parity.md)。原生 OpenViking 0.5.5 接受过已过时 `If-Match`，共享或多写者自动更新需要服务端 CAS 或统一写入口。长期记忆沿用原生插件。隔离 OpenViking 0.5.5 已验证原生提交、归档和异步提炼。两个新建工作区会话验证偏好命中与 profile 事实回读，一个新建非工作区会话核对偏好原文标记。账号启用 `agent_evolution` 后，用确定性推理夹具完成 case → trajectory → Experience，原生任务 `9b66a0a4-eb0e-461e-8bcc-8fca7e4fdd20` 完成。Experience 精确读取返回 200，两个新建工作区会话均命中该 Experience，归属为用户级 `self`。增加严格断言与索引可见性轮询后，复跑任务 `2e9d39e1-ab59-4c52-bc25-9b3efa97ebad` 退出码为 0。复现见 [原生记忆探针](../../memory-server-probe.md)。Curator 当前范围为本 DSH profile 的直接读取，跨设备治理需要统一的 OpenViking 停用语义。
 
 
 ## 2026-11-23 · v0.2.2 默认复盘与存量技能

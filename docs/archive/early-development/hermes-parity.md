@@ -11,4 +11,4 @@
 | 使用统计与 Curator | 统计当前 profile 内成功读取的技能，维护最近使用、纳管和归档状态。每天巡检，15 天标记闲置，30 天归档 | 归档保留远端正文和附件，拦截当前 profile 的直接工具读取。远端检索、已加载的会话内容与其他客户端需要独立的状态同步能力 |
 | 长期记忆 | 使用既有 OpenViking Memory 的原生召回、捕获、提交与工作区 peer，跟踪已提交的 Experience 结果出处 | 独立夹具验证两个工作区的不同 peer、原生调用序列和审计查询零新增请求。原生 OpenViking 0.5.5 隔离探针已验证提交、归档、异步提炼和 profile、preference 精确回读。启用账号演进后，隔离探针以确定性推理完成 case → trajectory → Experience。精确回读为 200，两个新工作区会话均以用户级 `self` 命中 |
 
-测试命令和实测结果见 [NOTES.md](../NOTES.md)。
+测试命令和实测结果见 [NOTES.md](NOTES.md)。

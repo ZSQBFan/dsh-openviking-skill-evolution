@@ -20,4 +20,4 @@ npm run test:release:dsh -- /absolute/path/to/existing-output-directory
 
 门禁在标准输出记录包版本、tarball SHA-256、成员内容摘要、提案 ID、模型证据序号和正文写入前后的哈希。应使用成功后保留的同一份 `.tgz`，并将标准输出留作验收证据。现有同名文件会使保留步骤失败。省略目录可只运行验证，由脚本清理临时包与 profile。
 
-此门禁覆盖真实 DSH 的认证 HTTP 路由和插件生命周期。会话事件、模型输出与 OpenViking 响应均来自隔离夹具。浏览器渲染、真实模型和真实 OpenViking 的验收见 [用户验收测试](user-acceptance-test.md)。
+此门禁覆盖真实 DSH 的认证 HTTP 路由和插件生命周期。会话事件、模型输出与 OpenViking 响应均来自隔离夹具。实际模型及本地 OpenViking 夹具的补充验证见[真实模型复盘验收](live-review-acceptance.md)。早期浏览器和真实 OpenViking 的验证场景见[历史用户验收计划](archive/uat-0.2.5/user-acceptance-test.md)。

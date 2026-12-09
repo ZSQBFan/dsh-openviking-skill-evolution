@@ -4,5 +4,9 @@ coverage/
 .DS_Store
 *.log
 
+# Local QA evidence and generated diagrams
+/qa-results/
+/.archify/
+
 # OpenViking machine-local settings
 .openviking/config.local.json

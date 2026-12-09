@@ -5,6 +5,7 @@
 - Give the reviewer up to three correction attempts after an invalid response, independently of transport retries. Each correction identifies the affected fields, their actual and expected values, and how to fix them.
 - Accept targeted field patches and complete corrected decisions that preserve fields outside the allowed repair scope. Record each attempt’s outcome in review diagnostics.
 - Accept a single standalone Markdown JSON fence, matching the SA1 decoder used for Claude responses.
+- Organize developer documentation and test entry points, archive superseded plans, and remove the old v0.2.5 installation package from the checkout.
 
 ## 0.3.3
 

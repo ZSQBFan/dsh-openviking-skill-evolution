@@ -47,6 +47,6 @@
 
 ## 开发与反馈
 
-使用 Node.js 22 或以上版本运行 `npm test` 和 `npm run test:release`。发版前，同一候选包还需通过隔离 DSH Web 的审批门禁，见 [发布验证](https://github.com/ZSQBFan/dsh-openviking-skill-evolution/blob/main/docs/release-verification.md)。反馈时请附上 DSH 版本、系统和复现步骤，并先移除日志中的私人信息。详见 [Issues](https://github.com/ZSQBFan/dsh-openviking-skill-evolution/issues) 和 [更新日志](CHANGELOG.md)。
+使用 Node.js 22 或以上版本运行 `npm test` 和 `npm run test:release`。发版前，同一候选包还需通过隔离 DSH Web 的审批门禁，见 [发布验证](https://github.com/ZSQBFan/dsh-openviking-skill-evolution/blob/main/docs/release-verification.md)。其他开发与兼容性资料见[文档导航](https://github.com/ZSQBFan/dsh-openviking-skill-evolution/blob/main/docs/README.md)。反馈时请附上 DSH 版本、系统和复现步骤，并先移除日志中的私人信息。详见 [Issues](https://github.com/ZSQBFan/dsh-openviking-skill-evolution/issues) 和 [更新日志](CHANGELOG.md)。
 
 [MIT](LICENSE) · zsqbfan
