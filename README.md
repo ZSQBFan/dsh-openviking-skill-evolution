@@ -6,7 +6,7 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-3da76a" alt="MIT"></a>
 </p>
 
-这个 DeepSeek Harness（DSH）插件会把一次任务中验证过的做法整理成**存放在 OpenViking 的技能**。技能是一份可反复使用的操作说明，例如一套发布前检查步骤。以后在新会话里遇到类似任务，Agent 可以从 OpenViking 找到并按这份说明操作。
+本插件为 DeepSeek Harness（DSH）提供基于会话证据的技能复盘功能。它根据会话中的操作记录、验证结果和用户反馈，识别可复用的做法，并提出新建或修订技能的建议。符合条件的提案可按设置自动写入 OpenViking，也可在用户确认后写入。技能是一份可复用的操作说明，Agent 可以在后续会话中按任务需要检索并参考。
 
 ## 举个例子
 
@@ -15,6 +15,8 @@
 3. 插件生成提案，建议新建技能或更新已有技能。符合条件的私有技能按你选的方式写入 OpenViking。下次换个会话做发布，Agent 仍可查到这份技能。
 
 OpenViking 保存技能正文和文本附件，DSH 负责从实际任务里发现改进、展示差异并记录版本。另一台设备上的 DSH 连到同一 OpenViking 账号，也可以读取这份私有技能。
+
+**OpenViking 是本插件的必要依赖。** OpenViking 是一个面向 AI Agent 的开源上下文数据库，用于集中存储和检索记忆、知识资料和技能。本插件是 OpenViking 在 DSH 中的配套扩展，依赖 DSH 的 OpenViking 记忆插件连接到可用的 OpenViking 服务。缺少这项连接时，技能检索和写回功能不可用，生成的提案只能保留在本地。[OpenViking 官方 GitHub 仓库](https://github.com/volcengine/OpenViking)
 
 ## 安装
 
