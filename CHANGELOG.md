@@ -6,6 +6,7 @@
 - Accept targeted field patches and complete corrected decisions that preserve fields outside the allowed repair scope. Record each attempt’s outcome in review diagnostics.
 - Accept a single standalone Markdown JSON fence, matching the SA1 decoder used for Claude responses.
 - Organize developer documentation and test entry points, archive superseded plans, and remove the old v0.2.5 installation package from the checkout.
+- Rewrite the README around saving verified workflows as OpenViking skills and reusing them in later DSH sessions.
 
 ## 0.3.3
 
