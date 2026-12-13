@@ -1,3 +1,5 @@
+import { z } from 'zod';
+
 const LIMIT = 64;
 const MAX_TEXT = 64 * 1024;
 const TOOLS = /^mcp__openviking__(find|search|list|read|multi_read)$/;
@@ -55,9 +57,24 @@ function scopedHits(root, tool, text) {
   }))];
 }
 
+const seq = z.int().nonnegative();
+const call = { seq, callId: z.string() };
+const lookup = z.enum(['find', 'search', 'list']);
+const read = z.enum(['read', 'multi_read']);
+
 export const memoryLinkProjection = {
   key: 'openviking-skill-evolution/memory-link',
   stateVersion: 1,
+  stateSchema: z.strictObject({
+    inheritedEventCount: seq,
+    recentCalls: z.array(z.union([
+      z.strictObject({ ...call, tool: lookup, root: z.string().regex(ROOT) }),
+      z.strictObject({ ...call, tool: read, uri: z.string().regex(FILE) }),
+    ])).max(LIMIT),
+    experiences: z.array(z.strictObject({ kind: z.enum(['injection', 'recall']), uri: z.string().regex(FILE),
+      tool: z.union([lookup, read]), callSeq: seq, resultSeq: seq })).max(LIMIT),
+    lastInjectedSeq: seq.nullable(), lastProfileSeq: seq.nullable(), lastCommitBoundarySeq: seq.nullable(),
+  }),
   init: (_header, inheritedEventCount) => ({ inheritedEventCount, recentCalls: [], experiences: [], lastInjectedSeq: null,
     lastProfileSeq: null, lastCommitBoundarySeq: null }),
   apply(state, { seq, type, data }) {

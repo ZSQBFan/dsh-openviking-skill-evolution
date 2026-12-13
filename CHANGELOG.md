@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Restore startup on DSH 0.3.0-rc.1 by declaring Zod schemas for the skill, memory-link and automatic review projections. Keep existing checkpoint formats and versions.
 - Give the reviewer up to three correction attempts after an invalid response, independently of transport retries. Each correction identifies the affected fields, their actual and expected values, and how to fix them.
 - Accept targeted field patches and complete corrected decisions that preserve fields outside the allowed repair scope. Record each attempt’s outcome in review diagnostics.
 - Accept a single standalone Markdown JSON fence, matching the SA1 decoder used for Claude responses.

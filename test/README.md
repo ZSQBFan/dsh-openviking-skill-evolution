@@ -2,6 +2,7 @@
 
 ## 常用命令
 
+- 首次运行前执行 `npm ci --ignore-scripts` 安装锁定的 Zod 依赖。
 - `npm test` 运行 `test/*.test.js` 中的单元与契约测试。
 - `npm run test:release` 检查打包白名单、导出和候选包加载。
 - `npm run test:release:dsh` 在隔离 DSH Web 中验证同一候选包的安装、启用、重启和卸载。宿主路径与参数见[发布验证](../docs/release-verification.md)。
@@ -18,6 +19,7 @@
 - [governance.test.js](governance.test.js) — 设置、提案和运行记录。
 - [memory-link.test.js](memory-link.test.js) — OpenViking 记忆联动投影和状态。
 - [native-identity.test.js](native-identity.test.js) — OpenViking 原生连接身份。
+- [projection-state.test.js](projection-state.test.js) — 三个会话投影的检查点恢复和损坏数据校验。
 - [review-contract.test.js](review-contract.test.js) — reviewer 响应契约和证据约束。
 - [review-error-registry.test.js](review-error-registry.test.js) — 复盘错误码和阶段映射。
 - [review-history-attribution.test.js](review-history-attribution.test.js) — 历史复盘错误归因。

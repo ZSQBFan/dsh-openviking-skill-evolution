@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdtempSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -44,6 +44,10 @@ try {
   assert.equal(manifest.dsh.bundle.patch, './cordis.patch.yml');
   mkdirSync(dirname(packageDir), { recursive: true });
   renameSync(join(work, 'package'), packageDir);
+  // Offline unpack check. The Web smoke test installs the tarball through DSH itself.
+  const zod = dirname(fileURLToPath(import.meta.resolve('zod/package.json')));
+  assert.equal(JSON.parse(readFileSync(join(zod, 'package.json'), 'utf8')).version, manifest.dependencies.zod);
+  symlinkSync(zod, join(work, 'node_modules', 'zod'), 'junction');
   execFileSync(process.execPath, ['--input-type=module', '--eval', String.raw`
     import assert from 'node:assert/strict';
     import { readFileSync } from 'node:fs';

@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { z } from 'zod';
 import { skillManageTool } from './skill-tool.js';
 import { automaticReviewProjection, buildEvidencePacket, createDshReviewAdapter, decodeReviewerOutput, projectReviewPolicy, reviewerOperationToProposal, validateReviewerOutput } from './automatic-review.js';
 import { createCurator } from './curator.js';
@@ -19,8 +20,16 @@ import { resolveWorkflowCoverage, validateWorkflowCoverage } from './workflow-ro
 const digest = value => createHash('sha256').update(value).digest('hex');
 const sessionKey = session => String(session.id);
 const eligible = session => session?.header?.origin !== 'subagent';
+const eventSeq = z.int().nonnegative();
+const eventLimit = 1024;
 const automaticEvidence = {
   key: 'openviking-skill-evolution/automatic-evidence', stateVersion: 2,
+  stateSchema: z.strictObject({
+    inheritedEventCount: eventSeq,
+    origin: z.strictObject({ fingerprint: z.string(), goal: z.string(), seq: eventSeq }).optional(),
+    // Preserve DSH-owned event fields, including surface operations and source sequences.
+    events: z.array(z.looseObject({ type: z.string(), seq: eventSeq, time: z.number(), data: z.looseObject({}) })).max(eventLimit),
+  }),
   init: (_header, inheritedEventCount) => ({ inheritedEventCount, events: [] }),
   apply(state, event) {
     if (!state.origin) {
@@ -29,7 +38,7 @@ const automaticEvidence = {
     }
     if (event.seq < state.inheritedEventCount || !/^(user\/message|assistant\/message|turn\/|tool\/|interruption|session\/interrupted|abort|error|failure)/.test(event.type)) return state;
     if (event.type === 'turn/end' && event.data?.reason?.kind === 'forked') return state;
-    return { ...state, events: [...state.events, event].slice(-1024) };
+    return { ...state, events: [...state.events, event].slice(-eventLimit) };
   },
 };
 

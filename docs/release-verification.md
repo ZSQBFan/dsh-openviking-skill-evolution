@@ -5,6 +5,7 @@ CI 在 Node.js 22 和 24 上运行 `npm test` 和 `npm run test:release`。打�
 发布前再运行真实 DSH Web 门禁。将 `DSH_NODE_EXECUTABLE` 指向已安装的 DSH Node 或 Electron 可执行文件，将 `DSH_INSTALL_DIR` 指向同一安装的 DSH 包目录，其中须包含 `lib/bin.js`。
 
 ```sh
+npm ci --ignore-scripts
 npm test
 npm run test:release:dsh -- /absolute/path/to/existing-output-directory
 ```

@@ -76,8 +76,16 @@ export async function apply(ctx) {
       for (const name of ['skill-approve', 'skill-reject', 'skill-rollback']) assert.equal(command(name), undefined);
 
       if (previous === undefined) {
-        const origin = `http://127.0.0.1:${ctx.webServer.port}`;
-        const login = await fetch(ctx.connection.authenticatedUrl(origin), { redirect: 'manual' });
+        const origin = ctx.webServer.getOrigin?.() ?? `http://127.0.0.1:${ctx.webServer.port}`;
+        const entries = [];
+        if (typeof ctx.connection.authenticatedUrl === 'function') {
+          entries.push({ open: true, url: ctx.connection.authenticatedUrl(origin) });
+        } else {
+          ctx.emit(ctx.webServer, 'webserver/entry-url', origin, entries);
+        }
+        const entry = entries.find(item => item.open && new URL(item.url).origin === origin);
+        assert(entry, 'isolated Web profile published a local entry URL');
+        const login = await fetch(entry.url, { redirect: 'manual' });
         const cookie = login.headers.get('set-cookie')?.split(';')[0];
         assert(cookie, 'fixture login established an owner session');
         async function request(action, input, currentSession) {

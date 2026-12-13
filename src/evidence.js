@@ -1,3 +1,5 @@
+import { z } from 'zod';
+
 const READ = 'mcp__openviking__read';
 const SKILL = /^viking:\/\/(?:user\/[A-Za-z0-9_.-]+|agent)\/skills\/[A-Za-z0-9_-]{1,64}\/SKILL\.md$/;
 const HOME = /^viking:\/\/~\/skills\/[A-Za-z0-9_-]{1,64}\/SKILL\.md$/;
@@ -73,9 +75,25 @@ function compact(event) {
   return null;
 }
 
+const seq = z.int().nonnegative();
+const readFields = { seq, callId: z.string(), requestedUris: z.array(z.string()).min(1) };
+const resultFields = { type: z.literal('tool/result'), ...readFields, ok: z.boolean() };
+const commandFields = { seq, commandId: z.string() };
+
 export const evidenceProjection = {
   key: 'openviking-skill-evolution/evidence',
   stateVersion: 2,
+  stateSchema: z.strictObject({
+    inheritedEventCount: seq,
+    calls: z.array(z.strictObject({ type: z.literal('tool/call'), ...readFields, full: z.boolean() })).max(LIMIT),
+    evidence: z.array(z.union([
+      z.strictObject({ ...resultFields, ok: z.literal(true), uri: z.string().regex(SKILL), body: z.string(), frontmatter: z.string(), callSeq: seq }),
+      z.strictObject(resultFields),
+      z.strictObject({ type: z.literal('user/message'), seq, text: z.string() }),
+      z.strictObject({ type: z.literal('command/run'), ...commandFields }),
+      z.strictObject({ type: z.literal('command/done'), ...commandFields, id: z.string().regex(/^[a-f0-9]{64}$/) }),
+    ])).max(LIMIT),
+  }),
   init: (_header, inheritedEventCount) => ({ inheritedEventCount, calls: [], evidence: [] }),
   apply(state, event) {
     if (event.seq < state.inheritedEventCount) return state;
