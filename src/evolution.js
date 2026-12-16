@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { z } from 'zod';
+import { z } from 'zod/v4';
 import { skillManageTool } from './skill-tool.js';
 import { automaticReviewProjection, buildEvidencePacket, createDshReviewAdapter, decodeReviewerOutput, projectReviewPolicy, reviewerOperationToProposal, validateReviewerOutput } from './automatic-review.js';
 import { createCurator } from './curator.js';

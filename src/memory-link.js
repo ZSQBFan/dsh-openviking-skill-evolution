@@ -1,4 +1,4 @@
-import { z } from 'zod';
+import { z } from 'zod/v4';
 
 const LIMIT = 64;
 const MAX_TEXT = 64 * 1024;

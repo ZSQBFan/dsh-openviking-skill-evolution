@@ -5,6 +5,22 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { apply } from '../index.js';
 import { baseline, seedReview, uri } from './release-gate.mjs';
+import { execFileSync } from 'node:child_process';
+
+test('projection modules select Zod v4 even when a host caches the bare zod namespace', () => {
+  const script = `
+    import { registerHooks } from 'node:module';
+    const hooks = registerHooks({ resolve(name, context, next) {
+      if (name === 'zod') return { url: 'data:text/javascript,export const z = {}', shortCircuit: true };
+      return next(name, context);
+    } });
+    await import('./src/evidence.js');
+    await import('./src/memory-link.js');
+    await import('./src/evolution.js');
+    hooks.deregister();
+  `;
+  execFileSync(process.execPath, ['--input-type=module', '-e', script], { cwd: new URL('../', import.meta.url), stdio: 'pipe' });
+});
 
 test('all versioned DSH projections restore existing checkpoints and reject malformed rows', async t => {
   const directory = await mkdtemp(join(tmpdir(), 'skill-projections-'));

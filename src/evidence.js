@@ -1,4 +1,4 @@
-import { z } from 'zod';
+import { z } from 'zod/v4';
 
 const READ = 'mcp__openviking__read';
 const SKILL = /^viking:\/\/(?:user\/[A-Za-z0-9_.-]+|agent)\/skills\/[A-Za-z0-9_-]{1,64}\/SKILL\.md$/;
