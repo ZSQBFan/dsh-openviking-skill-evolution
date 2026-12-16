@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { memoryLinkProjection as projection, memoryLinkStatus } from '../src/memory-link.js';
+import { memoryLinkProjection as projection, memoryLinkStatus, memoryConnectionStatus } from '../src/memory-link.js';
 
 const uri = 'viking://user/fixture/memories/experiences/run-smoke.md';
 const root = 'viking://~/memories/experiences';
@@ -62,4 +62,32 @@ test('skips inherited, unrelated, failed, partial and cross-account evidence', (
   ], 3);
   assert.deepEqual(memoryLinkStatus(session, projected, runtime).experiences, []);
   assert.equal(memoryLinkStatus(session, projected, runtime).recall.lastInjectedSeq, null);
+});
+
+test('shared-flow plugin uses config and committed injection without inventing private runtime state', () => {
+  const modern = { source: 'shared-config', config: { ...state.config, user: 'owner' } };
+  const projected = fold([
+    event(0, 'user/message', { source: { kind: 'plugin', plugin: 'openviking-memory', form: 'instructions' } }),
+    event(1, 'user/message', { source: { kind: 'plugin:openviking-memory', form: 'recall' } }),
+    call(2, 'read', { uri }), result(3, '# Fixture'),
+  ]);
+  assert.equal(memoryConnectionStatus(modern), 'configured');
+  assert.equal(memoryConnectionStatus(modern, { writer: {} }), 'verified');
+  assert.equal(memoryConnectionStatus(modern, { writer: {}, current: () => false }), 'configured');
+  const status = memoryLinkStatus(session, projected, modern, { owner: 'fixture' });
+  assert.equal(status.state, 'observed');
+  assert.equal(status.ovSessionId, null);
+  assert.equal(status.peerId, 'repo:fixture');
+  assert.equal(status.recall.lastProfileSeq, 0);
+  assert.equal(status.capture.hasPendingWrites, null);
+  assert.equal(status.capture.remoteCommit, 'unverified');
+  assert.equal(status.experiences.length, 1);
+  assert.doesNotMatch(JSON.stringify(status), /secret|\/fixture\/workspace/);
+  assert.equal(memoryLinkStatus(session, fold([]), modern).state, 'unobserved');
+  modern.config.enabled = false;
+  assert.equal(memoryConnectionStatus(modern, { writer: {} }), 'disabled');
+  assert.equal(memoryLinkStatus(session, projected, modern).state, 'disabled');
+  modern.config.enabled = true;
+  modern.config.skipSubagentSessions = true;
+  assert.equal(memoryLinkStatus({ ...session, header: { origin: 'subagent' } }, projected, modern).state, 'excluded');
 });

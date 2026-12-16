@@ -15,7 +15,7 @@ const required = [
   'client.js', 'src/approval.js', 'src/automatic-review.js', 'src/curator.js', 'src/dashboard.js',
   'src/evidence.js', 'src/evolution.js', 'src/governance.js', 'src/workflow-evidence.js', 'src/workflow-routing.js',
   'src/review-correction.js', 'src/review-errors.js', 'src/review-retry.js',
-  'src/review-stream-log.js', 'src/memory-link.js', 'src/native-identity.js', 'src/ov-adapter.js', 'src/review.js', 'src/skill-archive.js', 'src/attachments.js', 'src/skill-tool.js',
+  'src/review-stream-log.js', 'src/memory-link.js', 'src/memory-runtime.js', 'src/native-identity.js', 'src/ov-adapter.js', 'src/review.js', 'src/skill-archive.js', 'src/attachments.js', 'src/skill-tool.js',
 ];
 const allowed = new Set([...required, 'LICENSE', 'LICENSE.md']);
 const work = mkdtempSync(join(tmpdir(), 'skill-evolution-pack-'));

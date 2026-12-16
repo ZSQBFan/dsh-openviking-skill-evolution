@@ -104,7 +104,8 @@ window.__ModuleLoader__.load({
         memoryScope: 'Recall scope', memoryActor: 'Current agent', memoryAll: 'All accessible agents',
         memoryOn: 'On', memoryOff: 'Off', memoryUnknown: 'Unknown', memoryLinked: 'Linked', memoryUnobserved: 'Session state not available yet',
         memorySession: 'Current conversation', memoryNoSession: 'No conversation selected',
-        memoryConfigured: 'Configured, connection not yet observed', memoryObserved: 'Connection observed',
+        memoryConfigured: 'Configured, connection not yet verified', memoryObserved: 'Connection observed',
+        memoryVerified: 'Server identity verified', memoryActivityObserved: 'Memory context observed',
         memoryInitializing: 'Connecting', memoryExcluded: 'Excluded from memory', memoryUnavailable: 'Memory plugin unavailable',
         memoryExperiences: 'Experience activity', memoryInjected: 'Read into context', memoryRecalled: 'Found in recall',
         technicalDetails: 'Technical details', dshSessionId: 'DSH session ID', ovSessionId: 'OpenViking session ID', peerId: 'Memory space',
@@ -194,7 +195,8 @@ window.__ModuleLoader__.load({
         memoryScope: '检索范围', memoryActor: '当前代理', memoryAll: '所有可访问的代理',
         memoryOn: '已开启', memoryOff: '已关闭', memoryUnknown: '未知', memoryLinked: '已关联', memoryUnobserved: '暂未读取到会话状态',
         memorySession: '当前会话', memoryNoSession: '未选中会话',
-        memoryConfigured: '已配置，尚未检测到连接', memoryObserved: '已检测到连接',
+        memoryConfigured: '已配置，连接尚未核验', memoryObserved: '已检测到连接',
+        memoryVerified: '服务端身份已核验', memoryActivityObserved: '已观测到记忆上下文',
         memoryInitializing: '正在连接', memoryExcluded: '此会话已排除', memoryUnavailable: '记忆插件未连接',
         memoryExperiences: '经验记忆活动', memoryInjected: '已读取到上下文', memoryRecalled: '已检索',
         technicalDetails: '技术详情', dshSessionId: 'DSH 会话 ID', ovSessionId: 'OpenViking 会话 ID', peerId: '记忆空间',
@@ -346,11 +348,11 @@ window.__ModuleLoader__.load({
     }
 
     const memoryStates = {
-      linked: 'memoryLinked', unobserved: 'memoryUnobserved', initializing: 'memoryInitializing',
+      linked: 'memoryLinked', observed: 'memoryActivityObserved', disabled: 'memoryOff', unobserved: 'memoryUnobserved', initializing: 'memoryInitializing',
       excluded: 'memoryExcluded', unavailable: 'memoryUnavailable', no_session: 'memoryNoSession',
     };
     const memoryConnections = {
-      observed: 'memoryObserved', configured: 'memoryConfigured', disabled: 'memoryOff', unavailable: 'memoryUnavailable',
+      observed: 'memoryObserved', verified: 'memoryVerified', configured: 'memoryConfigured', disabled: 'memoryOff', unavailable: 'memoryUnavailable',
     };
 
     function Overview({ data, review, settings, t }) {
@@ -375,7 +377,7 @@ window.__ModuleLoader__.load({
       const technical = {
         dshSessionId: data?.dshSessionId, ovSessionId: data?.ovSessionId, peerId: data?.peerId,
         lastInjectedSeq: recall?.lastInjectedSeq, lastProfileSeq: recall?.lastProfileSeq,
-        lastCommitBoundarySeq: capture?.lastCommitBoundarySeq, remoteCommit: state === 'linked' ? capture?.remoteCommit : null,
+        lastCommitBoundarySeq: capture?.lastCommitBoundarySeq, remoteCommit: ['linked', 'observed'].includes(state) ? capture?.remoteCommit : null,
       };
       const activity = rows(experiences).filter(item => typeof item?.uri === 'string').reverse();
       const facts = entries => h('dl', { className: 'ove-facts' }, entries.map(([label, value]) =>

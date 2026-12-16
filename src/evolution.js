@@ -12,6 +12,7 @@ import { isSkillUri } from './evidence.js';
 import { createGovernance } from './governance.js';
 import { createNativeConnectionResolver } from './native-identity.js';
 import { memoryConnectionStatus, memoryLinkProjection, memoryLinkStatus } from './memory-link.js';
+import { createMemoryRuntimeResolver } from './memory-runtime.js';
 import { applyCreateDiff, applySkillDiff, buildCreateDiff, buildReplacementDiff, listReviewCandidates, review } from './review.js';
 import { extractWorkflowEvidence, groupWorkflowEvidence, workflowOrigin } from './workflow-evidence.js';
 import { createOpenVikingAdapter } from './ov-adapter.js';
@@ -187,8 +188,9 @@ function bindProposal(parsed, raw, packet, state, sessionId, belongs, checkpoint
 }
 
 export async function mountEvolution(ctx, options, evidence) {
+  const resolveMemoryRuntime = createMemoryRuntimeResolver(ctx);
   const resolveConnection = options.owner === null
-    ? createNativeConnectionResolver(() => ctx.get('openvikingMemory'), options.directory) : undefined;
+    ? createNativeConnectionResolver(resolveMemoryRuntime, options.directory) : undefined;
   const governance = await createGovernance({ ...options, resolveConnection });
   const profileCurator = await createCurator(options);
   const streamLog = createReviewStreamLog(options.directory);
@@ -248,16 +250,20 @@ export async function mountEvolution(ctx, options, evidence) {
       .reduce((policy, event) => automaticReviewProjection(policy, event, settings), undefined);
   }
 
-  function workflowFor(session, settings) {
+  async function workflowFor(session, settings, runtime, active) {
     if (!settings.workflow?.enabled) return undefined;
     const sessionId = sessionKey(session);
-    const runtime = ctx.get('openvikingMemory');
+    runtime ??= await resolveMemoryRuntime(session.header?.cwd);
     const linked = memoryLinkStatus(session, undefined, runtime);
     const native = runtime?.states?.get?.(session.id)?.config;
+    if (runtime?.source === 'shared-config') active ??= await governance.connection();
+    const modernScope = runtime?.source === 'shared-config' && runtime.config.enabled !== false &&
+      active?.writer && active.current?.() !== false && runtime.config.peerId
+      ? digest(JSON.stringify([active.writer.origin, runtime.config.account, active.owner, runtime.config.peerId])) : undefined;
     const workflowScope = options.owner ? 'current-project'
-      : linked.state === 'linked' && linked.peerId && native?.user
+      : modernScope ?? (linked.state === 'linked' && linked.peerId && native?.user
         ? digest(JSON.stringify([runtime.config?.baseUrl ?? runtime.config?.endpoint, native.account, native.user, linked.peerId]))
-        : `session:${sessionId}`;
+        : `session:${sessionId}`);
     const projected = automatic.stateOf(session);
     const current = extractWorkflowEvidence(projected.events, { sessionId, scope: workflowScope, origin: projected.origin });
     const attempts = [...governance.workflowAttempts().reverse()
@@ -275,7 +281,7 @@ export async function mountEvolution(ctx, options, evidence) {
     const config = governance.settings();
     const previous = seen.get(sessionId);
     const policy = policyFor(session, config, previous);
-    const workflow = workflowFor(session, config);
+    let workflow;
     const snapshot = evidence.stateOf(session);
     const seq = policy?.lastSeq ?? snapshot.evidence.at(-1)?.seq ?? -1;
     if (config.mode === 'off') return { status: 'disabled' };
@@ -309,6 +315,7 @@ export async function mountEvolution(ctx, options, evidence) {
     try {
       checkpoint('prepare');
       signal.throwIfAborted();
+      workflow = await workflowFor(session, config);
       const drafts = listReviewCandidates(snapshot, sessionId).candidates.filter(item => item.status === 'ready');
       proposal = drafts.length === 1 ? review(snapshot, sessionId, drafts[0].uri) : null;
       if (!proposal?.proposalId || (previous && proposal.evidence.userSeq <= previous.seq)) proposal = null;
@@ -516,9 +523,9 @@ export async function mountEvolution(ctx, options, evidence) {
       background(async () => {
         let workflow;
         if (settings.workflow?.enabled) {
-          workflow = workflowFor(session, settings);
+          workflow = await workflowFor(session, settings);
           await governance.recordWorkflowAttempt(workflow.current);
-          workflow = workflowFor(session, settings);
+          workflow = await workflowFor(session, settings);
         }
         const state = policyFor(session, settings, seen.get(id));
         const now = Date.now();
@@ -641,17 +648,20 @@ export async function mountEvolution(ctx, options, evidence) {
   };
   ctx.inject(['connection'], connectionCtx => {
     mountDashboard(connectionCtx, { actions, snapshot: async ({ sessionId } = {}) => {
-      const active = await governance.connection();
-      const settings = governance.settings(active);
+      let active = await governance.connection();
+      let settings = governance.settings(active);
       const curator = await getCurator(active);
       const skillState = curator.snapshot();
-      const canWrite = Boolean(active?.writer);
-      const canManage = Boolean(options.owner ?? active?.owner);
-      const runtime = ctx.get('openvikingMemory');
       const agent = sessionId && (ctx.get('agents')?.get(sessionId) ?? agentById.get(sessionId));
       const session = agent?.session;
+      const runtime = await resolveMemoryRuntime(session?.header?.cwd);
+      if (active?.current?.() === false) active = undefined;
       const history = governance.history();
-       const workflow = session ? workflowFor(session, settings) : undefined;
+       const workflow = session ? await workflowFor(session, settings, runtime, active) : undefined;
+      if (active?.current?.() === false) active = undefined;
+      settings = governance.settings(active);
+      const canWrite = Boolean(active?.writer);
+      const canManage = Boolean(options.owner ?? active?.owner);
       return { status: { state: running ? 'running' : settings.mode === 'off' ? 'disabled' : 'idle', mode: settings.mode,
         sessionId: running?.sessionId ?? selected, lastRun: history[0]?.at }, settings, history,
        workflow: { enabled: settings.workflow?.enabled === true, attemptCount: governance.workflowAttempts().length, groupCount: workflow?.groupCount ?? 0,
@@ -659,8 +669,8 @@ export async function mountEvolution(ctx, options, evidence) {
             failureCount: workflow.signal.failureCount, unknownCount: workflow.signal.unknownCount } },
       proposals: await governance.proposals(active, curator.isArchived), preservedVersions: await governance.preservedVersions(active), ...skillState,
       memory: {
-         connection: memoryConnectionStatus(runtime),
-         ...(session ? memoryLinkStatus(session, memory.stateOf(session), runtime) : { state: sessionId ? 'unobserved' : 'no_session' }),
+         connection: memoryConnectionStatus(runtime, active),
+         ...(session ? memoryLinkStatus(session, memory.stateOf(session), runtime, active) : { state: sessionId ? 'unobserved' : 'no_session' }),
        },
       capabilities: { run: settings.mode !== 'off' && Boolean(ctx.get('sessionController')?.resolveAgent || ctx.get('agents') || agentById.size), settings: true, preview: true,
         approve: canWrite, reject: canWrite, rollback: canWrite, verifyWrite: canWrite, applyDraft: true, curator: true,

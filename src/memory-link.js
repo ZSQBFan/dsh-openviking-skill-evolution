@@ -112,9 +112,10 @@ export const memoryLinkProjection = {
 
 const enabled = (...settings) => !settings.some(value => value === false || (record(value) && value.enabled === false));
 
-export function memoryConnectionStatus(runtime) {
+export function memoryConnectionStatus(runtime, connection) {
   if (!runtime) return 'unavailable';
   if (runtime.config?.enabled === false) return 'disabled';
+  if (connection?.writer && connection.current?.() !== false) return 'verified';
   if (runtime.states instanceof Map) {
     for (const entry of runtime.states.values()) {
       if (entry?.ready === true) return 'observed';
@@ -123,34 +124,43 @@ export function memoryConnectionStatus(runtime) {
   return 'configured';
 }
 
-export function memoryLinkStatus(session, projected, runtime) {
+export function memoryLinkStatus(session, projected, runtime, connection) {
+  if (connection?.current?.() === false) connection = undefined;
   // stateFor() creates state, so only inspect an existing native entry. This is
   // a version-sensitive observation, not a second owner of the OV lifecycle.
   const dshSessionId = String(session.id);
   const entry = runtime?.states instanceof Map ? runtime.states.get(session.id) : undefined;
-  const config = entry?.dshSessionId === dshSessionId && record(entry.config) && id(entry.ovSessionId) ? entry.config : null;
+  const legacyConfig = entry?.dshSessionId === dshSessionId && record(entry.config) && id(entry.ovSessionId) ? entry.config : null;
+  // Shared-flow releases publish no runtime/states service. Configuration and
+  // committed injections are separate evidence; neither proves a remote commit.
+  const modern = runtime?.source === 'shared-config' && record(runtime.config);
+  const config = legacyConfig ?? (modern ? runtime.config : null);
+  const disabled = runtime?.config?.enabled === false;
   const excluded = runtime?.config?.skipSubagentSessions === true && session.header?.origin === 'subagent';
-  const owner = id(config?.user);
+  const visible = config && !excluded && !disabled;
+  const injected = projected?.lastInjectedSeq != null || projected?.lastProfileSeq != null;
+  const owner = id(connection?.owner ?? (modern && config?.sendIdentityHeaders !== true ? null : config?.user));
   const root = owner && `viking://user/${owner}/memories/experiences`;
   return {
     dshSessionId,
-    state: !runtime ? 'unavailable' : excluded ? 'excluded' : !config ? 'unobserved' : entry.ready ? 'linked' : 'initializing',
-    ovSessionId: config && !excluded ? entry.ovSessionId : null,
-    peerId: config && !excluded ? id(config.peerId) : null,
+    state: !runtime ? 'unavailable' : disabled ? 'disabled' : excluded ? 'excluded' : modern ? (injected ? 'observed' : 'unobserved')
+      : !config ? 'unobserved' : entry.ready ? 'linked' : 'initializing',
+    ovSessionId: visible && legacyConfig ? entry.ovSessionId : null,
+    peerId: visible ? id(config.peerId) : null,
     recall: {
-      enabled: config && !excluded ? enabled(config.enabled, config.autoRecall, config.recall, config.syncRecall) : null,
-      scope: config && !excluded ? (config.recallPeerScope === 'actor' ? 'actor' : 'all') : null,
+      enabled: visible ? enabled(config.enabled, config.autoRecall, config.recall, config.syncRecall) : null,
+      scope: visible ? (config.recallPeerScope === 'actor' ? 'actor' : 'all') : null,
       lastInjectedSeq: projected?.lastInjectedSeq ?? null,
       lastProfileSeq: projected?.lastProfileSeq ?? null,
     },
     capture: {
-      enabled: config && !excluded ? enabled(config.enabled, config.autoCapture, config.capture, config.syncTurns) : null,
-      toolResultsEnabled: config && !excluded ? config.captureToolResults === true : null,
-      hasPendingWrites: config && !excluded && typeof entry.hasPendingWrites === 'boolean' ? entry.hasPendingWrites : null,
+      enabled: visible ? enabled(config.enabled, config.autoCapture, config.capture, config.syncTurns) : null,
+      toolResultsEnabled: visible ? config.captureToolResults === true : null,
+      hasPendingWrites: visible && legacyConfig && typeof entry.hasPendingWrites === 'boolean' ? entry.hasPendingWrites : null,
       lastCommitBoundarySeq: projected?.lastCommitBoundarySeq ?? null,
       remoteCommit: 'unverified',
     },
-    experiences: root && ROOT.test(root) && !excluded
+    experiences: root && ROOT.test(root) && visible
       ? (projected?.experiences ?? []).filter(item => fileRoot(item.uri) === root) : [],
   };
 }

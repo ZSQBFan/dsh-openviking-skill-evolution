@@ -23,18 +23,19 @@ function nativeConfig(runtime) {
   if (!config.apiKey && !config.sendIdentityHeaders) return null;
   const account = config.account ?? '';
   const origin = base.origin;
-  return { origin, account, nativeHeaders, key: digest([origin, account, nativeHeaders]) };
+  return { origin, account, nativeHeaders, key: digest([origin, account, nativeHeaders, runtime.generation]) };
 }
 
 export function createNativeConnectionResolver(getRuntime, directory) {
   let cached;
   return async function resolveConnection() {
-    const config = nativeConfig(getRuntime());
+    const runtime = await getRuntime();
+    const config = nativeConfig(runtime);
     if (!config) {
       cached = undefined;
       return unavailable;
     }
-    const current = () => nativeConfig(getRuntime())?.key === config.key;
+    const current = () => nativeConfig(runtime?.readCurrent ? runtime.readCurrent() : getRuntime())?.key === config.key;
     if (cached?.key === config.key && Date.now() < cached.expires) {
       const result = await cached.pending;
       return current() ? result : unverified;
