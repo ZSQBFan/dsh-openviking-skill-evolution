@@ -103,10 +103,10 @@ export async function apply(ctx) {
         }
         memoryStates.set(sessionId, { dshSessionId: sessionId, ovSessionId: 'release-ov-session', config: writer.config, ready: true });
         const currentMemory = (await request(undefined, undefined, sessionId)).memory;
-        assert.equal(currentMemory.connection, 'observed');
+        assert.equal(currentMemory.connection, 'verified');
         assert.equal(currentMemory.state, 'linked');
         assert.equal(currentMemory.ovSessionId, 'release-ov-session');
-        assert.deepEqual((await request()).memory, { connection: 'observed', state: 'no_session' });
+        assert.deepEqual((await request()).memory, { connection: 'verified', state: 'no_session' });
         steps.push('memory status finds an open session after installation');
         assert.deepEqual(await request('run', { sessionId }), { status: 'no_evidence' });
         steps.push('dashboard can review a session created before bundle installation');

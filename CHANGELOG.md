@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.3.4 — 2026-12-17
+
 - Import projection schemas explicitly from `zod/v4` so activation does not depend on the host's cached bare `zod` namespace.
 - Support OpenViking memory plugin 1.0.5 without its removed `openvikingMemory` service. Reuse the active plugin's configuration resolver, verify the server identity for skill writes, invalidate old connections after configuration changes, and report committed memory context separately from unverified capture delivery. Keep legacy runtime compatibility.
 - Restore startup on DSH 0.3.0-rc.1 by declaring Zod schemas for the skill, memory-link and automatic review projections. Keep existing checkpoint formats and versions.
