@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 0.3.5 — 2026-12-23
+
+- Declare the tested DSH compatibility ranges so plugin markets can evaluate host compatibility.
+
 ## 0.3.4 — 2026-12-17
 
 - Import projection schemas explicitly from `zod/v4` so activation does not depend on the host's cached bare `zod` namespace.

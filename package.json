@@ -1,6 +1,6 @@
 {
   "name": "dsh-openviking-skill-evolution",
-  "version": "0.3.4",
+  "version": "0.3.5",
   "private": true,
   "license": "MIT",
   "repository": {"type": "git", "url": "git+https://github.com/ZSQBFan/dsh-openviking-skill-evolution.git"},
@@ -8,7 +8,7 @@
   "description": "DSH extension for reviewing OpenViking skills",
   "exports": {".": "./index.js", "./client": "./client.js", "./locale/*.json": "./locale/*.json", "./icon": "./icon.svg"},
   "files": ["index.js", "client.js", "src", "cordis.patch.yml", "locale", "icon.svg", "CHANGELOG.md", "docs/memory-link.md", "docs/m2-api-probe.md"],
-  "engines": {"node": ">=22"},
+  "engines": {"node": ">=22", "dsh": ">=0.2.2-rc.5 <0.3.0 || >=0.3.0-rc.2 <0.4.0-0"},
   "dependencies": {"zod": "4.6.6"},
   "scripts": {
     "test": "node --test test/*.test.js",
